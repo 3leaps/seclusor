@@ -31,7 +31,7 @@ release_resolve_decernor() {
     identity="$("${bin}" version -e)"
     version="$(sed -n 's/^Version:[[:space:]]*//p' <<<"${identity}" | head -1)"
     commit="$(sed -n 's/^Commit:[[:space:]]*//p' <<<"${identity}" | head -1)"
-    if ! python3 - "${version}" "${commit}" <<'PY'
+    if ! python3 - "${version}" "${commit}" <<'PY'; then
 import re
 import sys
 version, commit = sys.argv[1:3]
@@ -42,7 +42,6 @@ if tuple(map(int, version.split("."))) < (0, 1, 8):
 if not re.fullmatch(r"[0-9a-f]{7,40}", commit):
     raise SystemExit(1)
 PY
-    then
         echo "error: decernor version -e must report version >= 0.1.8 and a commit identity" >&2
         return 1
     fi
