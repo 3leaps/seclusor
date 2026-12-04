@@ -238,7 +238,18 @@ seclusor secrets run --file secrets.age --identity-file .\\identity.txt --projec
 ## Keys
 
 - `keys age identity generate --output <path>`
+- `keys age identity change-passphrase (--identity-file <path> | --identity-public-key <age1...>)`
 - `keys signing generate --output <path> --recipient <age1...>`
+
+`keys age identity change-passphrase` re-encrypts an identity file under a
+new passphrase in place (or protects a plaintext one). The identity and its
+recipient are unchanged. Channels: `--current-passphrase-{prompt,env,file,stdin}`
+(only for a protected file) and `--new-passphrase-{prompt,env,file,stdin}`; at
+most one may read stdin. `--dry-run` runs every check, including decrypting the
+re-protected result with the new passphrase, and writes nothing. stdout carries
+recipients only (`--json`: `recipients`, `transition`, `dry_run`, `committed`).
+It does not revoke anything: old copies of the file still open with the old
+passphrase. See [Identity files and recipients](identity-and-recipients.md#changing-the-passphrase).
 
 `keys signing generate` creates an age-encrypted Ed25519 signing-key file
 outside the repository root and prints the public verification identity:

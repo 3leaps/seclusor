@@ -405,8 +405,8 @@ fn read_blob_input_for_rekey_with_id(
             .map_err(|e| BlobReadForRekeyError::Other(CliError::Io(e)))?;
         if pre_nlink != 1 {
             return Err(BlobReadForRekeyError::Other(CliError::Message(format!(
-                "refusing in-place rekey of hardlinked input path {} (nlink = {pre_nlink}); \
-                 remove extra hardlinks before rekeying in place",
+                "refusing in-place rewrite of hardlinked input path {} (nlink = {pre_nlink}); \
+                 remove extra hardlinks before rewriting in place",
                 path.display()
             ))));
         }
@@ -461,8 +461,8 @@ fn read_blob_input_for_rekey_with_id(
         }
         if open_nlink != 1 {
             return Err(BlobReadForRekeyError::Other(CliError::Message(format!(
-                "refusing in-place rekey of hardlinked input path {} (nlink = {open_nlink}); \
-                 remove extra hardlinks before rekeying in place",
+                "refusing in-place rewrite of hardlinked input path {} (nlink = {open_nlink}); \
+                 remove extra hardlinks before rewriting in place",
                 path.display()
             ))));
         }
@@ -538,6 +538,23 @@ fn read_blob_input_for_rekey_with_id(
         },
         (0, 0),
     ))
+}
+
+/// Read an existing private file for an **in-place** rewrite, returning the
+/// compare-and-swap snapshot (exact bytes plus file identity, captured from
+/// one no-follow open) that [`atomic_write_private_ciphertext`] verifies before
+/// replacing the file.
+///
+/// Refuses symlinks / reparse points, non-regular files, hardlinked files and
+/// files larger than `hard_limit` bytes. The bytes are held in a zeroizing
+/// buffer because the file may hold plaintext key material.
+pub(crate) fn read_private_file_snapshot_for_in_place_rewrite(
+    path: &Path,
+    hard_limit: u64,
+) -> CliResult<PrivateCiphertextPriorSnapshot> {
+    read_blob_input_for_rekey_with_id(path, None, hard_limit, true)
+        .map(|(snapshot, _)| snapshot)
+        .map_err(CliError::from)
 }
 
 #[cfg(test)]

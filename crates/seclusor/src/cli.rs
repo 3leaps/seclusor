@@ -109,7 +109,31 @@ pub(crate) struct IdentityCommand {
 #[derive(Debug, Subcommand)]
 pub(crate) enum IdentitySubcommand {
     Generate(IdentityGenerateArgs),
+    #[command(
+        about = "Change the passphrase protecting an identity file, in place",
+        long_about = "Change the passphrase protecting an existing identity file, in place.\n\n\
+                      Re-encrypts the identity file under a new passphrase. A plaintext identity \
+                      file is protected by the same command (supply no current passphrase). \
+                      The identity and its age1... recipient do not change and no ciphertext \
+                      is touched.",
+        after_help = IDENTITY_CHANGE_PASSPHRASE_AFTER_HELP
+    )]
+    ChangePassphrase(IdentityChangePassphraseArgs),
 }
+
+const IDENTITY_CHANGE_PASSPHRASE_AFTER_HELP: &str = "\
+Warning:
+  This changes protection on this file only. Existing copies remain usable with
+  their old passphrase and no recipient is revoked. For suspected identity
+  compromise, generate a new identity and rekey affected secrets.
+
+Examples:
+  # Interactive: prompts for the current passphrase (if protected), then the new one twice
+  seclusor keys age identity change-passphrase --identity-file ~/.config/seclusor/identity.txt
+
+  # Non-interactive: current passphrase from a 0600 file, new passphrase from stdin
+  seclusor keys age identity change-passphrase --identity-file ./identity.txt \\
+      --current-passphrase-file ./current.pass --new-passphrase-stdin --json";
 
 #[derive(Debug, Parser)]
 pub(crate) struct DocsCommand {
@@ -145,6 +169,93 @@ pub(crate) struct IdentityGenerateArgs {
     pub(crate) output: PathBuf,
     #[command(flatten)]
     pub(crate) passphrase: PassphraseArgs,
+}
+
+#[derive(Debug, Parser)]
+#[command(group(
+    clap::ArgGroup::new("identity_selector")
+        .required(true)
+        .args(["identity_file", "identity_public_key"])
+))]
+pub(crate) struct IdentityChangePassphraseArgs {
+    #[arg(
+        long = "identity-file",
+        value_name = "PATH",
+        help = "Identity file to change in place (0600 and owned by the current user on Unix)"
+    )]
+    pub(crate) identity_file: Option<PathBuf>,
+    #[arg(
+        long = "identity-public-key",
+        value_name = "AGE1",
+        value_parser = parse_identity_public_key_arg,
+        help = "Select the identity file by its age1... recipient in the bounded keyring locations"
+    )]
+    pub(crate) identity_public_key: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["current_passphrase_env", "current_passphrase_file", "current_passphrase_stdin"],
+        help = "Prompt interactively for the current passphrase (no echo)"
+    )]
+    pub(crate) current_passphrase_prompt: bool,
+    #[arg(
+        long,
+        value_name = "VAR",
+        conflicts_with_all = ["current_passphrase_prompt", "current_passphrase_file", "current_passphrase_stdin"],
+        help = "Read the current passphrase from the named environment variable"
+    )]
+    pub(crate) current_passphrase_env: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["current_passphrase_prompt", "current_passphrase_env", "current_passphrase_stdin"],
+        help = "Read the current passphrase from a file (first line, 0600 enforced on Unix)"
+    )]
+    pub(crate) current_passphrase_file: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with_all = ["current_passphrase_prompt", "current_passphrase_env", "current_passphrase_file", "new_passphrase_stdin"],
+        help = "Read the current passphrase from stdin (one line)"
+    )]
+    pub(crate) current_passphrase_stdin: bool,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["new_passphrase_env", "new_passphrase_file", "new_passphrase_stdin"],
+        help = "Prompt interactively for the new passphrase, twice (no echo)"
+    )]
+    pub(crate) new_passphrase_prompt: bool,
+    #[arg(
+        long,
+        value_name = "VAR",
+        conflicts_with_all = ["new_passphrase_prompt", "new_passphrase_file", "new_passphrase_stdin"],
+        help = "Read the new passphrase from the named environment variable"
+    )]
+    pub(crate) new_passphrase_env: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["new_passphrase_prompt", "new_passphrase_env", "new_passphrase_stdin"],
+        help = "Read the new passphrase from a file (first line, 0600 enforced on Unix)"
+    )]
+    pub(crate) new_passphrase_file: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with_all = ["new_passphrase_prompt", "new_passphrase_env", "new_passphrase_file", "current_passphrase_stdin"],
+        help = "Read the new passphrase from stdin (one line)"
+    )]
+    pub(crate) new_passphrase_stdin: bool,
+
+    #[arg(
+        long,
+        help = "Run every check, including verification of the re-protected file, without writing"
+    )]
+    pub(crate) dry_run: bool,
+    #[arg(
+        long,
+        help = "Print a JSON report (recipients and transition only) on stdout"
+    )]
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, Parser)]

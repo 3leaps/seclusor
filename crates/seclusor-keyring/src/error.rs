@@ -106,6 +106,32 @@ pub enum KeyringError {
     #[error("passphrase-protected identity file decrypted to non-UTF-8 data")]
     ProtectedIdentityNotUtf8,
 
+    /// A current passphrase was supplied for an identity file that is not protected.
+    #[error("identity file is not passphrase-protected; do not supply a current passphrase")]
+    CurrentPassphraseForPlaintextIdentity,
+
+    /// The new passphrase was empty.
+    #[error("new passphrase must not be empty")]
+    EmptyNewPassphrase,
+
+    /// The new passphrase equals the current one (a no-op rotation).
+    #[error("new passphrase must differ from the current passphrase")]
+    UnchangedPassphrase,
+
+    /// Plaintext identity file content was not valid UTF-8.
+    #[error("identity file is not valid UTF-8")]
+    IdentityFileNotUtf8,
+
+    /// Re-protected identity output would exceed the protected-file size cap.
+    #[error(
+        "re-protected identity file would exceed maximum size of {max} bytes (actual: {actual})"
+    )]
+    StagedIdentityTooLarge { actual: usize, max: usize },
+
+    /// Staged re-protected identity did not decrypt to the expected recipients.
+    #[error("re-protected identity file failed verification; nothing was written")]
+    StagedIdentityVerificationFailed,
+
     /// Core-domain validation or model error.
     #[error(transparent)]
     Core(#[from] seclusor_core::SeclusorError),

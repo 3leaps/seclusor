@@ -31,6 +31,24 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   report on `stdout` under `--json`. `blob verify` decrypts and authenticates a
   blob in memory, prints the opening public key on `stdout`, and writes nothing
   to disk.
+- `keys age identity change-passphrase` re-encrypts an identity file under a
+  new passphrase in place, or protects a plaintext identity file. The identity,
+  its recipient, and all ciphertext are unchanged. Selects the file with
+  `--identity-file` or `--identity-public-key`; takes the current and new
+  passphrases from separate `--current-passphrase-*` / `--new-passphrase-*`
+  channels (prompt, env, file, stdin; at most one reads stdin); refuses an
+  empty or unchanged new passphrase and any `# public key:` comment that does
+  not match the identities in the file; decrypts the re-protected result with
+  the new passphrase before commit; and commits through the atomic
+  private-file writer with a compare-and-swap on the bytes it read.
+  `--dry-run` writes nothing. `--json` reports recipients and the transition
+  only (`schemas/seclusor/v1.1.0/identity-change-passphrase.schema.json`). It
+  does not revoke anything: existing copies keep their old passphrase.
+- `seclusor-keyring`: `prepare_identity_passphrase_change`,
+  `identity_file_protection`, `check_identity_file_pathguard`, and the
+  `PreparedPassphraseChange` / `VerifiedProtectedIdentity` /
+  `IdentityFileProtection` types, with new `KeyringError` variants for the
+  passphrase-change refusals.
 
 ### Changed
 

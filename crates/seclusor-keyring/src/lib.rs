@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use seclusor_core::constants::INLINE_CIPHERTEXT_PREFIX;
 use seclusor_core::validate::validate_strict;
 use seclusor_core::SecretsFile;
+use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 
 pub use error::{KeyringError, Result};
@@ -34,6 +35,9 @@ pub const MAX_IDENTITY_PUBLIC_METADATA_BYTES: usize = 8192;
 
 /// Marker for age-encrypted (passphrase-protected) identity files.
 const AGE_ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
+
+/// Leading bytes [`is_passphrase_protected_identity`] inspects for the marker.
+const PROTECTED_DETECTION_WINDOW: usize = 4096;
 
 /// Generated age identity material.
 #[derive(Clone, PartialEq, Eq)]
@@ -91,48 +95,60 @@ pub fn generate_identity_file_with_passphrase(
     enforce_identity_file_pathguard(path)?;
     let generated = generate_identity();
 
-    let inner = format!(
+    let inner = Zeroizing::new(format!(
         "# public key: {}\n{}\n",
         generated.recipient, generated.identity
-    );
+    ));
+    let contents = format_protected_identity_file(
+        std::slice::from_ref(&generated.recipient),
+        inner.as_bytes(),
+        passphrase,
+    )?;
+
+    let mut file = create_new_identity_file(path)?;
+    file.write_all(&contents)?;
+    file.flush()?;
+    Ok(generated)
+}
+
+/// Shared formatter for passphrase-protected identity files.
+///
+/// Layout: an outer comment header advertising each recipient (`# Public key:`),
+/// followed by an ASCII-armored age scrypt block whose plaintext is `inner`.
+/// The returned bytes contain only public metadata and ciphertext.
+fn format_protected_identity_file(
+    recipients: &[String],
+    inner: &[u8],
+    passphrase: &SecretString,
+) -> Result<Vec<u8>> {
+    let encryption_failed =
+        |_| KeyringError::Crypto(seclusor_crypto::CryptoError::EncryptionFailed);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"# This is a passphrase-protected seclusor identity file.\n");
+    for recipient in recipients {
+        out.extend_from_slice(format!("# Public key: {recipient}\n").as_bytes());
+    }
+    out.extend_from_slice(b"# To use this identity, you will be prompted for a passphrase.\n");
+
     // Encrypt the inner identity content with passphrase, writing directly
     // to an armored output so the file is ASCII-safe and contains the
     // BEGIN AGE ENCRYPTED FILE marker for detection.
     let encryptor = age::Encryptor::with_user_passphrase(secrecy::SecretString::from(
         passphrase.expose_secret().to_owned(),
     ));
-    let mut armored_buf = Vec::new();
-    {
-        let armor_writer = age::armor::ArmoredWriter::wrap_output(
-            &mut armored_buf,
-            age::armor::Format::AsciiArmor,
-        )
-        .map_err(|_| KeyringError::Crypto(seclusor_crypto::CryptoError::EncryptionFailed))?;
-        let mut encrypt_writer = encryptor
-            .wrap_output(armor_writer)
-            .map_err(|_| KeyringError::Crypto(seclusor_crypto::CryptoError::EncryptionFailed))?;
-        encrypt_writer
-            .write_all(inner.as_bytes())
-            .map_err(|_| KeyringError::Crypto(seclusor_crypto::CryptoError::EncryptionFailed))?;
-        encrypt_writer
-            .finish()
-            .and_then(|armor| armor.finish())
-            .map_err(|_| KeyringError::Crypto(seclusor_crypto::CryptoError::EncryptionFailed))?;
-    }
-
-    let mut file = create_new_identity_file(path)?;
-    writeln!(
-        file,
-        "# This is a passphrase-protected seclusor identity file."
-    )?;
-    writeln!(file, "# Public key: {}", generated.recipient)?;
-    writeln!(
-        file,
-        "# To use this identity, you will be prompted for a passphrase."
-    )?;
-    file.write_all(&armored_buf)?;
-    file.flush()?;
-    Ok(generated)
+    let armor_writer =
+        age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)
+            .map_err(encryption_failed)?;
+    let mut encrypt_writer = encryptor
+        .wrap_output(armor_writer)
+        .map_err(encryption_failed)?;
+    encrypt_writer.write_all(inner).map_err(encryption_failed)?;
+    encrypt_writer
+        .finish()
+        .and_then(|armor| armor.finish())
+        .map_err(encryption_failed)?;
+    Ok(out)
 }
 
 /// Check whether an identity file is passphrase-protected (age-encrypted).
@@ -141,7 +157,7 @@ pub fn generate_identity_file_with_passphrase(
 pub fn is_passphrase_protected_identity(path: impl AsRef<Path>) -> Result<bool> {
     let path = path.as_ref();
     let mut file = File::open(path)?;
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; PROTECTED_DETECTION_WINDOW];
     let n = file.read(&mut buf)?;
     let header = String::from_utf8_lossy(&buf[..n]);
     Ok(header.contains(AGE_ARMOR_BEGIN))
@@ -169,7 +185,20 @@ pub fn load_identity_file_with_passphrase(
     limited
         .read_to_end(&mut raw_bytes)
         .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
-    if raw_bytes.len() as u64 > max {
+    let inner = decrypt_protected_identity_bytes(&raw_bytes, passphrase)?;
+    Ok(seclusor_crypto::parse_identity_file_contents(&inner)?)
+}
+
+/// Decrypt the armored body of a passphrase-protected identity file held in
+/// memory, returning the inner identity file text.
+///
+/// Shared by the loader and by passphrase-change self-verification so both
+/// apply the same size cap, armor extraction and UTF-8 rules.
+fn decrypt_protected_identity_bytes(
+    raw_bytes: &[u8],
+    passphrase: &SecretString,
+) -> Result<Zeroizing<String>> {
+    if raw_bytes.len() > MAX_PROTECTED_IDENTITY_FILE_BYTES {
         return Err(KeyringError::ProtectedIdentityFileTooLarge {
             actual: raw_bytes.len() as u64,
             max: MAX_PROTECTED_IDENTITY_FILE_BYTES,
@@ -177,7 +206,7 @@ pub fn load_identity_file_with_passphrase(
     }
 
     let raw =
-        String::from_utf8(raw_bytes).map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
+        std::str::from_utf8(raw_bytes).map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
 
     // Extract the age-armored block (skip comment header lines)
     let armor_start = raw
@@ -194,16 +223,17 @@ pub fn load_identity_file_with_passphrase(
         let mut reader = decryptor
             .decrypt(std::iter::once(&pp_identity as &dyn age::Identity))
             .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
-        let mut buf = Vec::new();
+        let mut buf = Zeroizing::new(Vec::new());
         reader
             .read_to_end(&mut buf)
             .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
         buf
     };
 
-    let inner = String::from_utf8(decrypted).map_err(|_| KeyringError::ProtectedIdentityNotUtf8)?;
-
-    Ok(seclusor_crypto::parse_identity_file_contents(&inner)?)
+    // Validate in place so the only owned copy is itself zeroizing.
+    let inner =
+        std::str::from_utf8(&decrypted).map_err(|_| KeyringError::ProtectedIdentityNotUtf8)?;
+    Ok(Zeroizing::new(inner.to_owned()))
 }
 
 /// Load identities from an identity file, autodetecting plaintext vs protected.
@@ -228,6 +258,235 @@ pub fn load_identity_file_auto(
     } else {
         Ok(seclusor_crypto::load_identity_file(path)?)
     }
+}
+
+/// At-rest protection of an identity file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityFileProtection {
+    /// Plaintext `AGE-SECRET-KEY-...` lines.
+    Plaintext,
+    /// Passphrase-protected (age scrypt, ASCII-armored body).
+    Protected,
+}
+
+impl IdentityFileProtection {
+    /// Stable lowercase label (`plaintext` / `protected`) for machine output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plaintext => "plaintext",
+            Self::Protected => "protected",
+        }
+    }
+}
+
+/// Classify in-memory identity file bytes as plaintext or passphrase-protected.
+///
+/// Uses the same marker as [`is_passphrase_protected_identity`].
+pub fn identity_file_protection(raw: &[u8]) -> IdentityFileProtection {
+    if raw
+        .windows(AGE_ARMOR_BEGIN.len())
+        .any(|window| window == AGE_ARMOR_BEGIN.as_bytes())
+    {
+        IdentityFileProtection::Protected
+    } else {
+        IdentityFileProtection::Plaintext
+    }
+}
+
+/// Passphrase-protected identity file bytes that have already been decrypted in
+/// memory with the new passphrase and shown to yield the expected recipients.
+///
+/// Holds only public header metadata and ciphertext. `Debug` is redacted.
+pub struct VerifiedProtectedIdentity {
+    bytes: Vec<u8>,
+}
+
+impl VerifiedProtectedIdentity {
+    /// The staged file contents, ready for an atomic replace.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::fmt::Debug for VerifiedProtectedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedProtectedIdentity")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of [`prepare_identity_passphrase_change`]: nothing has been written.
+#[derive(Debug)]
+pub struct PreparedPassphraseChange {
+    /// Recipients (`age1...`) derived from the identities, in file order.
+    pub recipients: Vec<String>,
+    /// Protection of the input before the change.
+    pub from: IdentityFileProtection,
+    staged: VerifiedProtectedIdentity,
+}
+
+impl PreparedPassphraseChange {
+    /// The verified replacement file contents.
+    pub fn staged(&self) -> &VerifiedProtectedIdentity {
+        &self.staged
+    }
+}
+
+/// Prepare a change of the passphrase protecting an identity file, in memory.
+///
+/// `raw` must be the exact bytes read from the file (the caller keeps them as
+/// its compare-and-swap snapshot). `path` is used only for error context; this
+/// function performs no I/O.
+///
+/// Steps, failing closed at each:
+/// 1. Size cap, then classify plaintext vs protected.
+/// 2. A protected input requires `current`; a plaintext input refuses one.
+/// 3. `new` must be non-empty and differ from `current`.
+/// 4. Decrypt (protected) or take the plaintext as-is, parse **all**
+///    identities, and derive their recipients in file order.
+/// 5. Every `# public key:` comment, in the outer header and inside the
+///    identity text, must name a derived recipient
+///    ([`KeyringError::IdentityPublicKeyMismatch`] otherwise). Comments are
+///    never trusted on their own; absent comments are allowed.
+/// 6. Re-encrypt the identity text unchanged under `new` with the shared
+///    protected-file formatter.
+/// 7. Self-lockout check: decrypt the staged bytes with `new` through the
+///    loader's own decrypt path and require the exact same recipient list.
+///
+/// The identity, recipients and comment lines inside the file are preserved.
+/// Existing copies of the original file keep working with the old passphrase;
+/// this does not revoke anything.
+pub fn prepare_identity_passphrase_change(
+    raw: &[u8],
+    path: &Path,
+    current: Option<&SecretString>,
+    new: &SecretString,
+) -> Result<PreparedPassphraseChange> {
+    if raw.len() > MAX_PROTECTED_IDENTITY_FILE_BYTES {
+        return Err(KeyringError::ProtectedIdentityFileTooLarge {
+            actual: raw.len() as u64,
+            max: MAX_PROTECTED_IDENTITY_FILE_BYTES,
+        });
+    }
+
+    let from = identity_file_protection(raw);
+    match (from, current) {
+        (IdentityFileProtection::Protected, None) => {
+            return Err(KeyringError::ProtectedIdentityNoPassphrase)
+        }
+        (IdentityFileProtection::Plaintext, Some(_)) => {
+            return Err(KeyringError::CurrentPassphraseForPlaintextIdentity)
+        }
+        _ => {}
+    }
+
+    if new.expose_secret().is_empty() {
+        return Err(KeyringError::EmptyNewPassphrase);
+    }
+    if current.is_some_and(|current| current.expose_secret() == new.expose_secret()) {
+        return Err(KeyringError::UnchangedPassphrase);
+    }
+
+    let mismatch = || KeyringError::IdentityPublicKeyMismatch {
+        path: path.to_path_buf(),
+    };
+
+    // Inner identity text (zeroizing) plus any outer header to check.
+    let (inner, outer_header) = match (from, current) {
+        (IdentityFileProtection::Protected, Some(current)) => {
+            let inner = decrypt_protected_identity_bytes(raw, current)?;
+            (inner, Some(protected_outer_header(raw)?))
+        }
+        _ => {
+            let text = std::str::from_utf8(raw).map_err(|_| KeyringError::IdentityFileNotUtf8)?;
+            (Zeroizing::new(text.to_owned()), None)
+        }
+    };
+
+    let recipients = derive_identity_recipients(&inner)?;
+    if !advertised_keys_subset(&inner, &recipients) {
+        return Err(mismatch());
+    }
+    if let Some(outer) = outer_header {
+        if !advertised_keys_subset(outer, &recipients) {
+            return Err(mismatch());
+        }
+    }
+
+    let staged = format_protected_identity_file(&recipients, inner.as_bytes(), new)?;
+    drop(inner);
+
+    // Self-lockout verification through the loader's own decrypt + parse path.
+    // Any failure here means the staged bytes must not be committed.
+    if staged.len() > MAX_PROTECTED_IDENTITY_FILE_BYTES {
+        return Err(KeyringError::StagedIdentityTooLarge {
+            actual: staged.len(),
+            max: MAX_PROTECTED_IDENTITY_FILE_BYTES,
+        });
+    }
+    // The auto-loader only recognizes a protected file by the armor marker in
+    // its leading window; a staged file outside that window would load as
+    // (broken) plaintext.
+    let window = &staged[..staged.len().min(PROTECTED_DETECTION_WINDOW)];
+    if identity_file_protection(window) != IdentityFileProtection::Protected {
+        return Err(KeyringError::StagedIdentityVerificationFailed);
+    }
+    let verified_inner = decrypt_protected_identity_bytes(&staged, new)
+        .map_err(|_| KeyringError::StagedIdentityVerificationFailed)?;
+    let verified = derive_identity_recipients(&verified_inner)
+        .map_err(|_| KeyringError::StagedIdentityVerificationFailed)?;
+    let staged_outer = protected_outer_header(&staged)
+        .map_err(|_| KeyringError::StagedIdentityVerificationFailed)?;
+    if verified != recipients
+        || !advertised_keys_subset(&verified_inner, &verified)
+        || !advertised_keys_subset(staged_outer, &verified)
+    {
+        return Err(KeyringError::StagedIdentityVerificationFailed);
+    }
+
+    Ok(PreparedPassphraseChange {
+        recipients,
+        from,
+        staged: VerifiedProtectedIdentity { bytes: staged },
+    })
+}
+
+/// Parse every identity in `text` and derive recipients in file order.
+fn derive_identity_recipients(text: &str) -> Result<Vec<String>> {
+    Ok(seclusor_crypto::parse_identity_file_contents(text)?
+        .iter()
+        .map(|identity| identity.to_public().to_string())
+        .collect())
+}
+
+/// The comment header that precedes the armor block of a protected file.
+fn protected_outer_header(raw: &[u8]) -> Result<&str> {
+    let raw = std::str::from_utf8(raw).map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
+    let armor_start = raw
+        .find(AGE_ARMOR_BEGIN)
+        .ok_or(KeyringError::ProtectedIdentityDecryptFailed)?;
+    Ok(&raw[..armor_start])
+}
+
+/// True when every `# public key:` comment line in `text` names one of
+/// `recipients`. A public-key comment that does not parse as a recipient
+/// counts as a mismatch.
+fn advertised_keys_subset(text: &str, recipients: &[String]) -> bool {
+    text.lines().all(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('#') else {
+            return true;
+        };
+        if !rest
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("public key:")
+        {
+            return true;
+        }
+        public_key_from_comment_line(line).is_some_and(|key| recipients.contains(&key))
+    })
 }
 
 /// Resolve the primary platform seclusor config directory.
@@ -829,6 +1088,14 @@ fn parse_recipients_env_value(value: &str) -> Result<Vec<Recipient>> {
 fn dedupe_recipients(recipients: &mut Vec<Recipient>) {
     let mut seen = HashSet::new();
     recipients.retain(|recipient| seen.insert(recipient.to_string()));
+}
+
+/// Refuse identity-file paths inside a repository working tree.
+///
+/// The same guard `generate_identity_file*` applies before creating a file;
+/// callers rewriting an existing identity file in place run it first.
+pub fn check_identity_file_pathguard(path: impl AsRef<Path>) -> Result<()> {
+    enforce_identity_file_pathguard(path.as_ref())
 }
 
 fn enforce_identity_file_pathguard(path: &Path) -> Result<()> {
@@ -1944,5 +2211,269 @@ mod tests {
         }
 
         std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    // ---- identity passphrase change (in-memory preparation) ----
+
+    fn plaintext_identity_text(identities: &[&Identity]) -> String {
+        let mut text = String::from("# created: 2026-01-01T00:00:00Z\n");
+        for identity in identities {
+            text.push_str(&format!(
+                "# public key: {}\n{}\n",
+                identity.to_public(),
+                seclusor_crypto::identity_to_string(identity)
+            ));
+        }
+        text
+    }
+
+    fn protected_identity_bytes(identities: &[&Identity], passphrase: &str) -> Vec<u8> {
+        let recipients: Vec<String> = identities
+            .iter()
+            .map(|identity| identity.to_public().to_string())
+            .collect();
+        format_protected_identity_file(
+            &recipients,
+            plaintext_identity_text(identities).as_bytes(),
+            &SecretString::from(passphrase),
+        )
+        .expect("format protected identity")
+    }
+
+    fn change_path() -> PathBuf {
+        PathBuf::from("identity-change.txt")
+    }
+
+    fn change_err(raw: &[u8], current: Option<&str>, new: &str) -> KeyringError {
+        let current = current.map(SecretString::from);
+        match prepare_identity_passphrase_change(
+            raw,
+            &change_path(),
+            current.as_ref(),
+            &SecretString::from(new),
+        ) {
+            Ok(_) => panic!("passphrase change must be refused"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn passphrase_change_protected_to_protected_keeps_recipient_and_revokes_nothing() {
+        let identity = Identity::generate();
+        let original = protected_identity_bytes(&[&identity], "old-pass-alpha");
+
+        let prepared = prepare_identity_passphrase_change(
+            &original,
+            &change_path(),
+            Some(&SecretString::from("old-pass-alpha")),
+            &SecretString::from("new-pass-bravo"),
+        )
+        .expect("protected -> protected");
+
+        assert_eq!(prepared.from, IdentityFileProtection::Protected);
+        assert_eq!(prepared.recipients, vec![identity.to_public().to_string()]);
+        let staged = prepared.staged().as_bytes();
+        let staged_text = std::str::from_utf8(staged).expect("staged is ascii");
+        assert!(!staged_text.contains("AGE-SECRET-KEY-"));
+        assert!(staged_text.contains(&format!("# Public key: {}", identity.to_public())));
+
+        // New passphrase opens the staged file; it holds the same identity.
+        let inner = decrypt_protected_identity_bytes(staged, &SecretString::from("new-pass-bravo"))
+            .expect("new passphrase opens staged");
+        let reloaded = seclusor_crypto::parse_identity_file_contents(&inner).expect("parse");
+        let ciphertext =
+            seclusor_crypto::encrypt(b"payload", &[identity.to_public()]).expect("enc");
+        assert_eq!(
+            seclusor_crypto::decrypt(&ciphertext, &reloaded).expect("existing ciphertext"),
+            b"payload"
+        );
+
+        // Old passphrase no longer opens the staged file.
+        assert!(matches!(
+            decrypt_protected_identity_bytes(staged, &SecretString::from("old-pass-alpha")),
+            Err(KeyringError::ProtectedIdentityDecryptFailed)
+        ));
+        // A retained copy of the original still opens with the old passphrase:
+        // nothing is revoked.
+        decrypt_protected_identity_bytes(&original, &SecretString::from("old-pass-alpha"))
+            .expect("old copy still opens");
+    }
+
+    #[test]
+    fn passphrase_change_plaintext_to_protected_preserves_multi_identity_order() {
+        let first = Identity::generate();
+        let second = Identity::generate();
+        let text = plaintext_identity_text(&[&first, &second]);
+
+        let prepared = prepare_identity_passphrase_change(
+            text.as_bytes(),
+            &change_path(),
+            None,
+            &SecretString::from("new-pass-charlie"),
+        )
+        .expect("plaintext -> protected");
+
+        assert_eq!(prepared.from, IdentityFileProtection::Plaintext);
+        assert_eq!(
+            prepared.recipients,
+            vec![
+                first.to_public().to_string(),
+                second.to_public().to_string()
+            ]
+        );
+        let inner = decrypt_protected_identity_bytes(
+            prepared.staged().as_bytes(),
+            &SecretString::from("new-pass-charlie"),
+        )
+        .expect("decrypt staged");
+        // The identity text is carried over byte-for-byte, comments included.
+        assert_eq!(inner.as_str(), text);
+        let outer = protected_outer_header(prepared.staged().as_bytes()).expect("outer");
+        let first_at = outer
+            .find(&first.to_public().to_string())
+            .expect("first key");
+        let second_at = outer
+            .find(&second.to_public().to_string())
+            .expect("second key");
+        assert!(first_at < second_at, "outer header keeps file order");
+    }
+
+    #[test]
+    fn passphrase_change_refuses_bad_channel_combinations_before_crypto() {
+        let identity = Identity::generate();
+        let plaintext = plaintext_identity_text(&[&identity]);
+
+        assert!(matches!(
+            change_err(plaintext.as_bytes(), Some("anything"), "new-pass"),
+            KeyringError::CurrentPassphraseForPlaintextIdentity
+        ));
+        assert!(matches!(
+            change_err(plaintext.as_bytes(), None, ""),
+            KeyringError::EmptyNewPassphrase
+        ));
+
+        // Protected-input refusals use a syntactically protected stub so they
+        // cannot reach scrypt work.
+        let stub = format!(
+            "# Public key: {}\n{AGE_ARMOR_BEGIN}\n",
+            identity.to_public()
+        );
+        assert!(matches!(
+            change_err(stub.as_bytes(), None, "new-pass"),
+            KeyringError::ProtectedIdentityNoPassphrase
+        ));
+        assert!(matches!(
+            change_err(stub.as_bytes(), Some("same-pass"), "same-pass"),
+            KeyringError::UnchangedPassphrase
+        ));
+        assert!(matches!(
+            change_err(stub.as_bytes(), Some("old-pass"), ""),
+            KeyringError::EmptyNewPassphrase
+        ));
+
+        let oversized = vec![b'#'; MAX_PROTECTED_IDENTITY_FILE_BYTES + 1];
+        assert!(matches!(
+            change_err(&oversized, None, "new-pass"),
+            KeyringError::ProtectedIdentityFileTooLarge { .. }
+        ));
+        assert!(matches!(
+            change_err(&[0xff, 0xfe, b'\n'], None, "new-pass"),
+            KeyringError::IdentityFileNotUtf8
+        ));
+    }
+
+    #[test]
+    fn passphrase_change_wrong_current_passphrase_fails_closed_without_leak() {
+        let identity = Identity::generate();
+        let original = protected_identity_bytes(&[&identity], "right-pass-delta");
+        let err = change_err(&original, Some("wrong-pass-echo"), "new-pass-foxtrot");
+        assert!(matches!(err, KeyringError::ProtectedIdentityDecryptFailed));
+        let msg = format!("{err} {err:?}");
+        for needle in ["right-pass", "wrong-pass", "new-pass", "AGE-SECRET-KEY-"] {
+            assert!(!msg.contains(needle), "error leaked {needle}");
+        }
+    }
+
+    #[test]
+    fn passphrase_change_refuses_mislabeled_headers() {
+        let identity = Identity::generate();
+        let other = Identity::generate();
+
+        // Plaintext: inner `# public key:` names a key the file does not hold.
+        let mislabeled = format!(
+            "# public key: {}\n{}\n",
+            other.to_public(),
+            seclusor_crypto::identity_to_string(&identity)
+        );
+        assert!(matches!(
+            change_err(mislabeled.as_bytes(), None, "new-pass"),
+            KeyringError::IdentityPublicKeyMismatch { .. }
+        ));
+        // A public-key comment that is not a recipient is also a mismatch.
+        let garbage = format!(
+            "# public key: not-a-key\n{}\n",
+            seclusor_crypto::identity_to_string(&identity)
+        );
+        assert!(matches!(
+            change_err(garbage.as_bytes(), None, "new-pass"),
+            KeyringError::IdentityPublicKeyMismatch { .. }
+        ));
+
+        // Protected: correct inner, wrong outer header.
+        let good_inner = plaintext_identity_text(&[&identity]);
+        let outer_wrong = format_protected_identity_file(
+            &[other.to_public().to_string()],
+            good_inner.as_bytes(),
+            &SecretString::from("old-pass-golf"),
+        )
+        .expect("format");
+        assert!(matches!(
+            change_err(&outer_wrong, Some("old-pass-golf"), "new-pass-hotel"),
+            KeyringError::IdentityPublicKeyMismatch { .. }
+        ));
+
+        // Protected: correct outer header, wrong inner comment.
+        let outer_right = format_protected_identity_file(
+            &[identity.to_public().to_string()],
+            mislabeled.as_bytes(),
+            &SecretString::from("old-pass-india"),
+        )
+        .expect("format");
+        assert!(matches!(
+            change_err(&outer_right, Some("old-pass-india"), "new-pass-juliet"),
+            KeyringError::IdentityPublicKeyMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn passphrase_change_refuses_output_over_protected_cap() {
+        // Plaintext that fits the input cap but cannot be re-protected under it.
+        let identity = Identity::generate();
+        let mut text = plaintext_identity_text(&[&identity]);
+        while text.len() < MAX_PROTECTED_IDENTITY_FILE_BYTES - 64 {
+            text.push_str("# padding comment line ............................\n");
+        }
+        assert!(matches!(
+            change_err(text.as_bytes(), None, "new-pass-kilo"),
+            KeyringError::StagedIdentityTooLarge { .. }
+        ));
+    }
+
+    #[test]
+    fn prepared_passphrase_change_debug_is_redacted() {
+        let identity = Identity::generate();
+        let text = plaintext_identity_text(&[&identity]);
+        let prepared = prepare_identity_passphrase_change(
+            text.as_bytes(),
+            &change_path(),
+            None,
+            &SecretString::from("new-pass-lima"),
+        )
+        .expect("prepare");
+        let debug = format!("{prepared:?}");
+        assert!(!debug.contains("AGE-SECRET-KEY-"));
+        assert!(!debug.contains("new-pass-lima"));
+        assert!(!debug.contains("BEGIN AGE"));
+        assert!(debug.contains(&identity.to_public().to_string()));
     }
 }

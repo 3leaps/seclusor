@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "seclusor/v1.1.0/identity-change-passphrase",
+  "title": "seclusor Identity Change-Passphrase Output Schema",
+  "description": "stdout report of `seclusor keys age identity change-passphrase --json`. Carries recipients and the protection transition only; never paths, passphrases, or key material.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "recipients",
+    "transition",
+    "dry_run",
+    "committed"
+  ],
+  "properties": {
+    "recipients": {
+      "type": "array",
+      "description": "Recipients derived from the identities in the file, in file order. Unchanged by the operation.",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^age1[0-9a-z]+$"
+      }
+    },
+    "transition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "to"
+      ],
+      "properties": {
+        "from": {
+          "type": "string",
+          "enum": [
+            "plaintext",
+            "protected"
+          ]
+        },
+        "to": {
+          "type": "string",
+          "const": "protected"
+        }
+      }
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "committed": {
+      "type": "boolean",
+      "description": "True only when the replacement was committed. Always false under dry_run."
+    }
+  }
+}

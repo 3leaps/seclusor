@@ -8,6 +8,27 @@ seclusor keys age identity generate --output ~/.config/seclusor/identity.txt
 
 The command prints the public recipient to stdout.
 
+## Passphrase change, identity rotation, and rekey
+
+These are three different operations. Pick by what you need to change:
+
+| Goal                                                           | Operation                                                         | What changes                            | What does not                                                                           |
+| -------------------------------------------------------------- | ----------------------------------------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------- |
+| New passphrase on an identity file, or protect a plaintext one | `keys age identity change-passphrase`                             | The at-rest protection of **that file** | The identity, its recipient, every ciphertext, and any other copy of the file           |
+| Retire an identity (lost, leaked, or suspected compromised)    | Generate a new identity, then rekey                               | The identity and recipient              | Nothing about the old identity: anything it could decrypt before, an old copy still can |
+| Change who can decrypt                                         | `secrets rekey`, `secrets blob rekey`, `secrets blob rekey-batch` | The recipient set of the ciphertext     | The identities themselves                                                               |
+
+```bash
+seclusor keys age identity change-passphrase \
+  --identity-file ~/.config/seclusor/identity.txt
+```
+
+A passphrase change is not a revocation. age has no way to revoke a key:
+copies of the old file keep working with the old passphrase. For suspected
+compromise, rotate the identity and rekey, and rotate any secret whose
+ciphertext the old identity could already read. Details and flags:
+[Identity files and recipients](identity-and-recipients.md#changing-the-passphrase).
+
 ## Recipients
 
 Encryption accepts recipients from:
