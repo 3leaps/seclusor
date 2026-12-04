@@ -15,16 +15,32 @@ by `x25519-dalek` is unaffected.
 
 seclusor resolves two `curve25519-dalek` instances:
 
-| Instance              | Path                                                  | Surfaces                | Disposition                                                         |
-| --------------------- | ----------------------------------------------------- | ----------------------- | ------------------------------------------------------------------- |
-| `5.0.0` → **`5.1.0`** | `seclusor-crypto` (`signing`) → `ed25519-dalek 3.0.0` | root                    | **Remediated** by lockfile update in the same change as this record |
-| `4.1.3`               | `age 0.11.5` → `x25519-dalek 2.0.1`                   | root, TypeScript native | **Accepted** under this record                                      |
+| Instance              | Path                                                  | Surfaces                | Disposition                                                                                                                              |
+| --------------------- | ----------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `5.0.0` → **`5.1.0`** | `seclusor-crypto` (`signing`) → `ed25519-dalek 3.0.0` | root                    | **Remediated in the lockfile** in the same change as this record; committed Go prebuilt archives refresh at the next release (see below) |
+| `4.1.3`               | `age 0.11.5` → `x25519-dalek 2.0.1`                   | root, TypeScript native | **Accepted** under this record                                                                                                           |
 
 No patched `4.x` release exists, and `age 0.11.x` / `x25519-dalek 2.0.x` cannot
 resolve to `curve25519-dalek 5.x`. Per Crucible **EPR-0001** §3 and
 [SDR-0003](SDR-0003-rustsec-2026-0173-advisory-acceptance.md) /
 [SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md), a residual
 advisory needs its own dated, revisit-conditioned decision record.
+
+### Existing built artifacts
+
+The lockfile update does not rebuild artifacts that are already committed or
+published. The prebuilt Go static libraries in
+`bindings/go/seclusor/lib/<platform>/libseclusor_ffi.a` (built for `v0.2.3`)
+contain `curve25519-dalek 5.0.0` and `ed25519-dalek 3.0.0`, and default CGo
+linking uses those archives without rebuilding Rust. They were built with the
+pinned stable toolchain and no CPU-feature or backend overrides; for `5.0.0`,
+the AVX-512 backend requires an explicit backend cfg or compile-time
+`avx512ifma`/`avx512vl` target features, and inspection of the `x86_64`
+archives shows only the AVX2 backend. They are therefore not considered exposed,
+but they are not remediated by this change: they are replaced by the standard
+Go prebuilt-archive refresh for the next release, built from a lock that
+resolves `curve25519-dalek >= 5.1.0`. Release binaries already published for
+`v0.2.3` and earlier are covered by the same build-configuration argument.
 
 ## Decision
 
@@ -43,9 +59,13 @@ instance only, under the conditions below.
 ### 2) Why accepted
 
 - **Unaffected operation.** `age` uses `curve25519-dalek 4.1.3` only through
-  `x25519-dalek` for X25519 key agreement (Montgomery x-only scalar
-  multiplication), which the advisory identifies as unaffected. seclusor does
-  not perform Edwards or Ristretto arithmetic on this instance.
+  `x25519-dalek`. Attacker-influenced points (recipient public keys and stanza
+  ephemeral shares) reach only Montgomery x-only scalar multiplication, which
+  the advisory identifies as unaffected. The only Edwards arithmetic on this
+  instance is fixed-basepoint multiplication
+  (`EdwardsPoint::mul_base_clamped(..).to_montgomery()`) when `x25519-dalek`
+  derives a public key; it operates on the trusted curve basepoint, not on an
+  attacker-chosen point. No Ristretto arithmetic is used on this instance.
 - **Backend not reachable in seclusor builds.** For `4.0.0`–`4.1.3`, the
   AVX-512 backend is selected only when the crate is compiled with a **nightly**
   toolchain. seclusor builds and releases with a pinned **stable** toolchain and
@@ -66,7 +86,10 @@ instance only, under the conditions below.
   `(name, version, source, checksum)` pin for `curve25519-dalek 5.1.0` in
   `ci/parity-manifest.toml`. Any change to that instance, including a
   regression to `5.0.0`, fails `make parity-check` until the manifest is
-  regenerated and reviewed.
+  regenerated and reviewed. `make parity-check` runs inside both `make ci`
+  (and therefore `make pr-final`) and `make ci-security` (and therefore the
+  daily scheduled audit), so the version boundary is enforced wherever the
+  ignore is applied.
 
 ### 4) Owner and revisit
 
@@ -84,12 +107,16 @@ as unignored, if any of the following becomes true:
 - seclusor builds or releases with a nightly toolchain, a
   `curve25519_dalek_backend` cfg, `-C target-cpu=native`, or AVX-512
   `target_feature` flags;
-- seclusor code uses the `4.1.3` instance for Edwards or Ristretto arithmetic;
+- seclusor code or a newly resolved dependency uses the `4.1.3` instance for
+  Edwards or Ristretto scalar multiplication on a point other than the fixed
+  curve basepoint;
 - the advisory is amended to include X25519 / Montgomery operations.
 
 ## Consequences
 
-- `curve25519-dalek` on the Ed25519 signing path moves to the patched `5.1.0`.
+- `curve25519-dalek` on the Ed25519 signing path moves to the patched `5.1.0`
+  in the lockfile; committed Go prebuilt archives pick it up at the next
+  release's archive refresh.
 - `deny.toml` and `make ci-security` enumerate three accepted advisories
   (`RUSTSEC-2026-0173`, `RUSTSEC-2026-0374`, `RUSTSEC-2026-0620`), each pinned
   by ID with its own record.

@@ -506,8 +506,10 @@ audit: ## Run cargo-audit security scan
 # network. CI enforces this as a dedicated step so a new, unacknowledged advisory cannot
 # hide behind the ID-pinned ignores. cargo-audit does not read deny.toml, so the --ignore
 # IDs below MUST match deny.toml; drop each per its SDR-0003/SDR-0004/SDR-0005 removal
-# condition (revisit at v0.3.0). Both committed locks are scanned.
-ci-security: ## Run advisory + audit gates (network required; enforced in CI)
+# condition (revisit at v0.3.0). Both committed locks are scanned. parity-check is a
+# prerequisite because RUSTSEC-2026-0620 is ignored by ID: the full-identity manifest pin
+# keeps the curve25519-dalek 5.x instance on a patched release (SDR-0005 §3).
+ci-security: parity-check ## Run advisory + audit gates (network required; enforced in CI)
 	@echo "Running advisory + audit gates..."
 	@command -v cargo-deny >/dev/null 2>&1 || { echo "[!!] cargo-deny not found (run 'make bootstrap')"; exit 1; }
 	@command -v cargo-audit >/dev/null 2>&1 || { echo "[!!] cargo-audit not found (run 'make bootstrap')"; exit 1; }
@@ -821,7 +823,7 @@ version-check: ## Validate version consistency across files
 
 # test-release-controls runs in the dedicated Release & Provenance Controls GHA job
 # (which carries gnupg, minisign, PyYAML, and decernor outside the goneat container).
-ci: fmt-check lint test deny license-check version-check check-child-env check-workflow-pins negative-control-embedded-docs ## Run container-safe CI quality checks
+ci: fmt-check lint test deny license-check version-check check-child-env check-workflow-pins negative-control-embedded-docs parity-check ## Run container-safe CI quality checks
 	@echo "[ok] CI checks passed"
 
 release-check: version-check ## Version consistency + package check
