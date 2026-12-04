@@ -158,6 +158,7 @@ pub(crate) fn handle_identity_change_passphrase(
         &path,
         MAX_PROTECTED_IDENTITY_FILE_BYTES as u64,
     )?;
+    bind_access_preflight_to_snapshot(&path, &snapshot)?;
     let from = identity_file_protection(&snapshot.bytes);
 
     let current_channel = current_passphrase_channel(&args);
@@ -233,6 +234,62 @@ pub(crate) fn handle_identity_change_passphrase(
     Ok(())
 }
 
+/// Re-establish the access preflight on the exact file the snapshot was read
+/// from, through a descriptor rather than the path.
+///
+/// The path-based preflight runs before the snapshot open, so a replacement or
+/// mode change in between would otherwise go unnoticed. Here a fresh no-follow
+/// open must resolve to the snapshot's `(dev, ino)`; its mode must be exactly
+/// `0600` and its owner the current user. The commit-time compare-and-swap then
+/// re-checks `(dev, ino, mode)` against the same snapshot, so these guarantees
+/// hold through the replace. Windows keeps the `identity generate` contract
+/// (no mode or owner enforcement).
+fn bind_access_preflight_to_snapshot(
+    path: &Path,
+    snapshot: &crate::atomic_write::PrivateCiphertextPriorSnapshot,
+) -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let (dev, ino, snapshot_mode) = snapshot.identity;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.dev() != dev || meta.ino() != ino {
+            return Err(CliError::ConcurrentModification {
+                path: path.display().to_string(),
+            });
+        }
+        for mode in [snapshot_mode, meta.mode() & 0o777] {
+            if mode != 0o600 {
+                return Err(
+                    seclusor_crypto::CryptoError::InsecureIdentityFilePermissions { actual: mode }
+                        .into(),
+                );
+            }
+        }
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let current_uid = unsafe { libc::getuid() };
+        if meta.uid() != current_uid {
+            return Err(
+                seclusor_crypto::CryptoError::IdentityFileNotOwnedByCurrentUser {
+                    file_uid: meta.uid(),
+                    current_uid,
+                }
+                .into(),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, snapshot);
+    }
+    Ok(())
+}
+
 /// Commit through the shared private-ciphertext writer and report the
 /// three-state outcome: committed (`Ok`), renamed but durability uncertain
 /// (`PostCommitFailure`), or not committed (any other error).
@@ -241,23 +298,30 @@ fn commit_passphrase_change(
     staged: &[u8],
     snapshot: crate::atomic_write::PrivateCiphertextPriorSnapshot,
 ) -> CliResult<()> {
-    match atomic_write_private_ciphertext(path, staged, Some(snapshot)) {
-        Ok(()) => Ok(()),
-        Err(err @ CliError::PostCommitFailure { .. }) => {
-            eprintln!(
-                "error: the new identity file may already have committed at {}; \
-                 verify which passphrase opens it before retrying",
-                path.display()
-            );
-            Err(err)
-        }
-        Err(err) => {
-            eprintln!(
-                "error: passphrase change was not committed; {} is unchanged",
-                path.display()
-            );
-            Err(err)
-        }
+    atomic_write_private_ciphertext(path, staged, Some(snapshot)).inspect_err(|err| {
+        eprintln!("{}", commit_failure_note(err, path));
+    })
+}
+
+/// The stderr note for a failed commit, by outcome class.
+fn commit_failure_note(err: &CliError, path: &Path) -> String {
+    match err {
+        CliError::PostCommitFailure { .. } => format!(
+            "error: the new identity file may already have committed at {}; \
+             verify which passphrase opens it before retrying",
+            path.display()
+        ),
+        // The target no longer matches what was read: someone else changed,
+        // replaced, linked or removed it. This command wrote nothing there.
+        CliError::ConcurrentModification { .. } => format!(
+            "error: passphrase change was not committed; {} changed after it was read \
+             and was not overwritten",
+            path.display()
+        ),
+        _ => format!(
+            "error: passphrase change was not committed; this command did not modify {}",
+            path.display()
+        ),
     }
 }
 
@@ -643,6 +707,8 @@ mod tests {
                 !matches!(err, CliError::PostCommitFailure { .. }),
                 "{fault:?} must report not-committed"
             );
+            let note = commit_failure_note(&err, &path);
+            assert!(note.contains("not committed"), "{fault:?}: {note}");
             if fault == AtomicFault::ForceCasMismatch {
                 assert!(
                     matches!(err, CliError::ConcurrentModification { .. }),
@@ -670,6 +736,7 @@ mod tests {
             let err = handle_identity_change_passphrase(args).expect_err("post-commit fault");
             inject_fault(None);
             assert!(matches!(err, CliError::PostCommitFailure { .. }), "{err}");
+            assert!(commit_failure_note(&err, &path).contains("may already have committed"));
             // Renamed: the protected file is in place and opens with the new passphrase.
             let loaded = seclusor_keyring::load_identity_file_with_passphrase(
                 &path,
@@ -681,6 +748,56 @@ mod tests {
                 identity.to_public().to_string()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_preflight_is_bound_to_the_snapshot_inode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, _) = plaintext_fixture(dir.path());
+        let snapshot = read_private_file_snapshot_for_in_place_rewrite(
+            &path,
+            MAX_PROTECTED_IDENTITY_FILE_BYTES as u64,
+        )
+        .expect("snapshot");
+        bind_access_preflight_to_snapshot(&path, &snapshot).expect("unchanged file binds");
+
+        // Mode change after the path preflight / snapshot is refused.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let err = bind_access_preflight_to_snapshot(&path, &snapshot).expect_err("0400");
+        assert!(
+            matches!(
+                err,
+                CliError::Crypto(
+                    seclusor_crypto::CryptoError::InsecureIdentityFilePermissions { actual: 0o400 }
+                )
+            ),
+            "{err}"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // A snapshot taken while the mode was not 0600 is refused even if the
+        // mode is restored afterwards.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let loose = read_private_file_snapshot_for_in_place_rewrite(
+            &path,
+            MAX_PROTECTED_IDENTITY_FILE_BYTES as u64,
+        )
+        .expect("snapshot");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        bind_access_preflight_to_snapshot(&path, &loose).expect_err("snapshot mode 0640");
+
+        // Replacing the file at the path is refused.
+        let staging = dir.path().join("swap.tmp");
+        write_private(&staging, b"# replaced\n");
+        fs::rename(&staging, &path).unwrap();
+        let err = bind_access_preflight_to_snapshot(&path, &snapshot).expect_err("swap");
+        assert!(
+            matches!(err, CliError::ConcurrentModification { .. }),
+            "{err}"
+        );
     }
 
     #[test]
@@ -720,6 +837,9 @@ mod tests {
             matches!(err, CliError::ConcurrentModification { .. }),
             "{err}"
         );
+        let note = commit_failure_note(&err, &path);
+        assert!(note.contains("changed after it was read"), "{note}");
+        assert!(!note.contains("unchanged"), "{note}");
         assert_eq!(fs::read_to_string(&path).unwrap(), swapped);
     }
 }

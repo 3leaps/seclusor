@@ -95,10 +95,14 @@ pub fn generate_identity_file_with_passphrase(
     enforce_identity_file_pathguard(path)?;
     let generated = generate_identity();
 
-    let inner = Zeroizing::new(format!(
-        "# public key: {}\n{}\n",
-        generated.recipient, generated.identity
+    let mut inner = Zeroizing::new(String::with_capacity(
+        "# public key: \n\n".len() + generated.recipient.len() + generated.identity.len(),
     ));
+    inner.push_str("# public key: ");
+    inner.push_str(&generated.recipient);
+    inner.push('\n');
+    inner.push_str(&generated.identity);
+    inner.push('\n');
     let contents = format_protected_identity_file(
         std::slice::from_ref(&generated.recipient),
         inner.as_bytes(),
@@ -223,10 +227,21 @@ fn decrypt_protected_identity_bytes(
         let mut reader = decryptor
             .decrypt(std::iter::once(&pp_identity as &dyn age::Identity))
             .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
-        let mut buf = Zeroizing::new(Vec::new());
-        reader
-            .read_to_end(&mut buf)
-            .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
+        // Fixed-size zeroizing buffer: the plaintext is always shorter than the
+        // armored ciphertext, so it never grows (no abandoned reallocations).
+        let mut buf = Zeroizing::new(vec![0u8; raw_bytes.len()]);
+        let mut total = 0usize;
+        loop {
+            if total == buf.len() {
+                return Err(KeyringError::ProtectedIdentityDecryptFailed);
+            }
+            match reader.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => return Err(KeyringError::ProtectedIdentityDecryptFailed),
+            }
+        }
+        buf.truncate(total);
         buf
     };
 
@@ -469,24 +484,42 @@ fn protected_outer_header(raw: &[u8]) -> Result<&str> {
     Ok(&raw[..armor_start])
 }
 
-/// True when every `# public key:` comment line in `text` names one of
-/// `recipients`. A public-key comment that does not parse as a recipient
-/// counts as a mismatch.
+/// Strict, allocation-free classification of one line for header validation.
+///
+/// `None`: not a public-key comment. `Some(Ok(key))`: a well-formed
+/// `# public key: age1...` comment (label case-insensitive) with exactly one
+/// token. `Some(Err(()))`: a public-key comment that is malformed (missing
+/// value, extra tokens, or not a recipient). Non-label lines, including any
+/// secret-key lines, are never copied.
+fn strict_public_key_comment(line: &str) -> Option<std::result::Result<String, ()>> {
+    const LABEL: &str = "public key:";
+    let rest = line.trim().strip_prefix('#')?.trim_start();
+    let head = rest.get(..LABEL.len())?;
+    if !head.eq_ignore_ascii_case(LABEL) {
+        return None;
+    }
+    let value = rest[LABEL.len()..].trim();
+    let mut tokens = value.split_whitespace();
+    match (tokens.next(), tokens.next()) {
+        (Some(token), None) => Some(
+            token
+                .parse::<Recipient>()
+                .map(|recipient| recipient.to_string())
+                .map_err(|_| ()),
+        ),
+        _ => Some(Err(())),
+    }
+}
+
+/// True when every `# public key:` comment line in `text` is well formed and
+/// names one of `recipients`.
 fn advertised_keys_subset(text: &str, recipients: &[String]) -> bool {
-    text.lines().all(|line| {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix('#') else {
-            return true;
-        };
-        if !rest
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("public key:")
-        {
-            return true;
-        }
-        public_key_from_comment_line(line).is_some_and(|key| recipients.contains(&key))
-    })
+    text.lines()
+        .all(|line| match strict_public_key_comment(line) {
+            None => true,
+            Some(Ok(key)) => recipients.contains(&key),
+            Some(Err(())) => false,
+        })
 }
 
 /// Resolve the primary platform seclusor config directory.
@@ -2443,6 +2476,55 @@ mod tests {
             change_err(&outer_right, Some("old-pass-india"), "new-pass-juliet"),
             KeyringError::IdentityPublicKeyMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn passphrase_change_header_validation_is_strict() {
+        let identity = Identity::generate();
+        let other = Identity::generate();
+        let secret = seclusor_crypto::identity_to_string(&identity);
+        let held = identity.to_public().to_string();
+
+        // Trailing tokens after a held key are malformed, even when the extra
+        // token is another (absent) recipient.
+        for junk in ["trailing-junk".to_string(), other.to_public().to_string()] {
+            let inner = format!("# public key: {held} {junk}\n{secret}\n");
+            assert!(matches!(
+                change_err(inner.as_bytes(), None, "new-pass"),
+                KeyringError::IdentityPublicKeyMismatch { .. }
+            ));
+        }
+        // An empty value is malformed.
+        let empty = format!("# public key:\n{secret}\n");
+        assert!(matches!(
+            change_err(empty.as_bytes(), None, "new-pass"),
+            KeyringError::IdentityPublicKeyMismatch { .. }
+        ));
+
+        // Outer header with a trailing token on a protected file.
+        let good_inner = plaintext_identity_text(&[&identity]);
+        let mut outer_junk = format_protected_identity_file(
+            &[],
+            good_inner.as_bytes(),
+            &SecretString::from("old-pass-mike"),
+        )
+        .expect("format");
+        let mut prefixed = format!("# Public key: {held} extra\n").into_bytes();
+        prefixed.append(&mut outer_junk);
+        assert!(matches!(
+            change_err(&prefixed, Some("old-pass-mike"), "new-pass-november"),
+            KeyringError::IdentityPublicKeyMismatch { .. }
+        ));
+
+        // Label case and surrounding whitespace stay accepted.
+        let upper = format!("#   PUBLIC KEY:   {held}  \n{secret}\n");
+        prepare_identity_passphrase_change(
+            upper.as_bytes(),
+            &change_path(),
+            None,
+            &SecretString::from("new-pass-oscar"),
+        )
+        .expect("well-formed uppercase label is accepted");
     }
 
     #[test]
