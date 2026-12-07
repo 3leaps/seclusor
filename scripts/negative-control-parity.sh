@@ -78,9 +78,9 @@ assert s2!=s, "zeroize source not mutated"; open(p,"w").write(s2)
 MUT_UTIL_SOURCE='
 import sys, re
 p=sys.argv[1]; s=open(p).read()
-b=re.compile(r"(\[\[package\]\]\nname = \"serde\"\nversion = \"[^\"]+\"\nsource = \")([^\"]+)(\")", re.S)
-s2=b.sub(lambda m: m.group(1)+"git+https://example.invalid/serde#"+"b"*40+m.group(3), s, count=1)
-assert s2!=s, "serde source not mutated"; open(p,"w").write(s2)
+b=re.compile(r"(\[\[package\]\]\nname = \"memchr\"\nversion = \"[^\"]+\"\nsource = \")([^\"]+)(\")", re.S)
+s2=b.sub(lambda m: m.group(1)+"git+https://example.invalid/memchr#"+"b"*40+m.group(3), s, count=1)
+assert s2!=s, "memchr source not mutated"; open(p,"w").write(s2)
 '
 MUT_REMOVE_ZEROIZE_PKG='
 import sys, re
@@ -126,9 +126,9 @@ assert s2!=s, "age dependencies not mutated"; open(p,"w").write(s2)
 MUT_UTIL_CHECKSUM='
 import sys, re
 p=sys.argv[1]; s=open(p).read()
-b=re.compile(r"(\[\[package\]\]\nname = \"serde\"\nversion = \"[^\"]+\"\nsource = \"[^\"]+\"\nchecksum = \")([0-9a-f]{64})(\")", re.S)
+b=re.compile(r"(\[\[package\]\]\nname = \"memchr\"\nversion = \"[^\"]+\"\nsource = \"[^\"]+\"\nchecksum = \")([0-9a-f]{64})(\")", re.S)
 s2=b.sub(lambda m: m.group(1)+"e"*64+m.group(3), s, count=1)
-assert s2!=s, "serde checksum not mutated"; open(p,"w").write(s2)
+assert s2!=s, "memchr checksum not mutated"; open(p,"w").write(s2)
 '
 MUT_MANIFEST_GHOST='
 import sys
@@ -136,11 +136,17 @@ p=sys.argv[1]; s=open(p).read().rstrip()+"\n\n"
 s+="[[crypto_components]]\nname = \"definitely-absent-crypto-canary\"\nversion = \"999.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\nsurfaces = [\"root\"]\n"
 open(p,"w").write(s)
 '
-MUT_MANIFEST_DROP_ZEROIZE='
+MUT_MANIFEST_DROP_UNDECLARED='
 import sys, re
 p=sys.argv[1]; s=open(p).read()
-s2=re.sub(r"\[\[crypto_components\]\]\nname = \"zeroize\"\n.*?\n\n", "", s, count=1, flags=re.S)
-assert s2!=s, "zeroize crypto_components entry not removed"; open(p,"w").write(s2)
+s2=re.sub(r"\[\[crypto_components\]\]\nname = \"bech32\"\n.*?\n\n", "", s, count=1, flags=re.S)
+assert s2!=s, "bech32 crypto_components entry not removed"; open(p,"w").write(s2)
+'
+MUT_MANIFEST_DROP_OOS_REACHABLE='
+import sys, re
+p=sys.argv[1]; s=open(p).read()
+s2=re.sub(r"\[\[crypto_components\]\]\nname = \"hybrid-array\"\n.*?\n\n", "", s, count=1, flags=re.S)
+assert s2!=s, "hybrid-array crypto_components entry not removed"; open(p,"w").write(s2)
 '
 MUT_MANIFEST_DEMOTE_ZEROIZE='
 import sys
@@ -158,9 +164,9 @@ assert s2!=s, "zeroize surfaces not narrowed"; open(p,"w").write(s2)
 MUT_MANIFEST_NARROW_UTIL='
 import sys, re
 p=sys.argv[1]; s=open(p).read()
-b=re.compile(r"(\[\[non_crypto_shared\]\]\nname = \"serde\"\n.*?surfaces = )\[[^\]]*\]", re.S)
+b=re.compile(r"(\[\[non_crypto_shared\]\]\nname = \"memchr\"\n.*?surfaces = )\[[^\]]*\]", re.S)
 s2=b.sub(lambda m: m.group(1)+"[\"root\"]", s, count=1)
-assert s2!=s, "serde surfaces not narrowed"; open(p,"w").write(s2)
+assert s2!=s, "memchr surfaces not narrowed"; open(p,"w").write(s2)
 '
 
 # --- identity divergence: security FAIL (2) / lockstep FAIL (4) ---
@@ -173,7 +179,7 @@ run_case "util-drift checksum (lockstep)" "$FAIL_UTIL" "$TS_LOCK" "$MUT_UTIL_CHE
 run_case "absent-from-non-anchor (crypto)" "$FAIL_CRYPTO" "$TS_LOCK" "$MUT_REMOVE_ZEROIZE_PKG"
 run_case "absent-from-anchor (crypto)" "$FAIL_CRYPTO" "$ROOT_LOCK" "$MUT_REMOVE_ZEROIZE_PKG"
 run_case "ghost-declared-absent-everywhere" "$FAIL_CRYPTO" "$MANIFEST" "$MUT_MANIFEST_GHOST"
-run_case "undeclared-node (dropped)" "$REFUSE" "$MANIFEST" "$MUT_MANIFEST_DROP_ZEROIZE"
+run_case "undeclared-node (dropped)" "$REFUSE" "$MANIFEST" "$MUT_MANIFEST_DROP_UNDECLARED"
 
 # --- per-component surface-scope reconciliation (coverage cannot shrink) ---
 run_case "surface-shrink (crypto -> root only)" "$REFUSE" "$MANIFEST" "$MUT_MANIFEST_NARROW_CRYPTO"
@@ -190,6 +196,7 @@ run_case "dangling-edge (undeclared version of declared name)" "$REFUSE" "$ROOT_
 
 # --- anti-fail-open: a core primitive cannot be parked as a utility ---
 run_case "core-crypto-demoted-to-util" "$FAIL_CRYPTO" "$MANIFEST" "$MUT_MANIFEST_DEMOTE_ZEROIZE"
+run_case "crypto also reachable from an out-of-scope root, dropped" "$FAIL_CRYPTO" "$MANIFEST" "$MUT_MANIFEST_DROP_OOS_REACHABLE"
 
 if [ "$status" -ne 0 ]; then
     log "one or more parity negative controls did not fire at their intended verdict"
