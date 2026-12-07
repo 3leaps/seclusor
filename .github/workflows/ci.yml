@@ -33,6 +33,10 @@ jobs:
           toolchain: "1.94.0"
       - name: Bootstrap pinned non-cargo tools
         shell: bash
+        env:
+          # Read-only job token so sfetch's GitHub API calls are authenticated
+          # (not subject to the shared unauthenticated per-IP rate limit).
+          SFETCH_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           FORCE=1 make bootstrap-release-tools
