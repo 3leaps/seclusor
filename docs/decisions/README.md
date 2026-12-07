@@ -20,6 +20,7 @@ This directory holds ADRs/SDRs/DDRs for the Rust rewrite.
 - `SDR-0002-secret-input-channels-and-cli-arg-policy.md`
 - `SDR-0003-rustsec-2026-0173-advisory-acceptance.md` (EPR-0001 §3 record of decision; `proc-macro-error2` build-time residual)
 - `SDR-0004-rustsec-2026-0374-advisory-acceptance.md` (EPR-0001 §3 record of decision; `basic-toml` build-time residual)
+- `SDR-0005-rustsec-2026-0620-advisory-acceptance.md` (EPR-0001 §3 record of decision; `curve25519-dalek 4.1.3` AVX-512 residual on the age X25519 path)
 
 ## Accepted DDRs
 
