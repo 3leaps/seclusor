@@ -37,8 +37,9 @@ getrandom = ["root", "ts-native"]
 
 # Declared out-of-scope subtree roots (fail-closed exemptions), each rationaled.
 # Non-crypto; they legitimately resolve differently between the full workspace lock
-# and the single-addon lock. The crypto RNG path (rand_core -> getrandom 0.2.17)
-# stays in scope; only the util getrandom 0.4.3 (via tempfile) is exempted.
+# and the single-addon lock. The crypto RNG path (rand_core -> getrandom 0.4.3)
+# stays in scope: getrandom is a declared crypto root, so tempfile's exemption
+# does not cover it.
 [out_of_scope_roots]
 i18n-embed = "localization runtime (fluent/langid); no crypto property; differs full-workspace vs single-addon"
 i18n-embed-fl = "localization proc-macro (fluent-syntax/intl/unic-langid + proc-macro-error3); compile-time, no crypto property"

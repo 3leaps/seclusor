@@ -60,9 +60,9 @@ the conditions below.
 
 ### 3) Enforcement (fail-closed)
 
-- Explicit ID-pinned entry in `deny.toml` (`RUSTSEC-2026-0374`) alongside
-  `RUSTSEC-2026-0173` (`SDR-0003`). No wildcard or crate-wide suppression is
-  used.
+- Explicit ID-pinned entry in `deny.toml` (`RUSTSEC-2026-0374`). No wildcard
+  or crate-wide suppression is used. (`RUSTSEC-2026-0173` was pinned alongside it
+  until `SDR-0003` closed on 2026-12-07.)
 - Matching `--ignore RUSTSEC-2026-0374` flags on both `cargo audit` invocations
   in `make ci-security` (root `Cargo.lock` and
   `bindings/typescript/native/Cargo.lock`), run on every PR (`ci.yml`) and daily
@@ -88,11 +88,11 @@ an unignored finding.
 
 ## Consequences
 
-- `deny.toml` and `make ci-security` explicitly enumerate the two build-time
-  `age` localization proc-macro residuals (`RUSTSEC-2026-0173` per `SDR-0003`
-  and `RUSTSEC-2026-0374` per `SDR-0004`) across both locks.
-- Any newly disclosed advisory outside those two exact IDs continues to fail CI
-  and scheduled audits immediately.
+- `deny.toml` and `make ci-security` explicitly enumerate the build-time `age`
+  localization proc-macro residual (`RUSTSEC-2026-0374` per `SDR-0004`) across
+  both locks. `RUSTSEC-2026-0173` (`SDR-0003`) is closed and no longer ignored.
+- Any newly disclosed advisory outside that exact ID continues to fail CI and
+  scheduled audits immediately.
 
 ## Related Decisions
 
