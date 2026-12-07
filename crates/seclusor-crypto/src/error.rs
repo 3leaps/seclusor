@@ -76,6 +76,14 @@ pub enum CryptoError {
     #[error("decryption failed")]
     DecryptionFailed,
 
+    /// Passphrase-encrypted data asks for more scrypt work than seclusor
+    /// accepts. Refused before the passphrase is tried.
+    #[error(
+        "passphrase-encrypted data uses scrypt work factor {required}, above the maximum of \
+         {max}; the passphrase was not tried"
+    )]
+    ScryptWorkFactorTooHigh { required: u8, max: u8 },
+
     /// Ciphertext was malformed or not an age payload.
     #[error("invalid ciphertext")]
     InvalidCiphertext,

@@ -1413,6 +1413,7 @@ dependencies = [
 name = "seclusor-keyring"
 version = "0.2.3"
 dependencies = [
+ "base64 0.22.1",
  "exacl",
  "seclusor-core",
  "seclusor-crypto",
