@@ -65,8 +65,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `RecipientKind` (`RecipientKind::Classic` for X25519 keys);
   `Identity::to_secret_string` returns the secret encoding. Recipients compare,
   hash and order by their canonical encoding. Recipient types seclusor does
-  not support (hybrid, tagged, plugin, ssh) are refused with
-  `CryptoError::UnsupportedRecipientType`, which names the type. Only
+  not support (hybrid, tagged, plugin, ssh) are refused by
+  `Recipient::from_str` with `CryptoError::UnsupportedRecipientType`, which
+  names the type; `parse_recipients` still reports them as
+  `CryptoError::InvalidRecipient`. Only
   `seclusor-crypto` depends on `age`; `seclusor-crypto` adds
   `encrypt_with_passphrase_armored_into` and
   `decrypt_armored_with_passphrase_bounded`. CLI, file formats, FFI, Go and

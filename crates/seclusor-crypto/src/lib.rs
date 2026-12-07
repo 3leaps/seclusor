@@ -41,6 +41,11 @@ pub fn identity_to_string(identity: &Identity) -> String {
 }
 
 /// Parse recipient strings into recipients.
+///
+/// Any entry that does not parse, including a recipient type seclusor does not
+/// support, is reported as [`CryptoError::InvalidRecipient`] with its index.
+/// Use [`Recipient::from_str`](std::str::FromStr::from_str) on a single value
+/// to get [`CryptoError::UnsupportedRecipientType`].
 pub fn parse_recipients<I, S>(recipients: I) -> Result<Vec<Recipient>>
 where
     I: IntoIterator<Item = S>,
@@ -52,12 +57,11 @@ where
         if recipient.is_empty() {
             return Err(CryptoError::InvalidRecipient { index });
         }
-        let parsed_recipient = recipient.parse::<Recipient>().map_err(|err| match err {
-            CryptoError::UnsupportedRecipientType { kind, .. } => {
-                CryptoError::UnsupportedRecipientType { index, kind }
-            }
-            _ => CryptoError::InvalidRecipient { index },
-        })?;
+        // Every parse failure, including a recognised-but-unsupported type,
+        // reports InvalidRecipient so list-parsing callers keep one error shape.
+        let parsed_recipient = recipient
+            .parse::<Recipient>()
+            .map_err(|_| CryptoError::InvalidRecipient { index })?;
         parsed.push(parsed_recipient);
     }
 
@@ -659,6 +663,23 @@ mod tests {
                 .expect("finish armor");
         }
         armored
+    }
+
+    #[test]
+    fn parse_recipients_reports_unsupported_types_as_invalid_at_their_index() {
+        let valid = parsed_recipient().to_string();
+        for unsupported in [
+            "age1pq1qqqqqqqqqqqqqqqq",
+            "age1tag1qqqqqqqqqqqqqqqq",
+            "age1yubikey1qqqqqqqqqqqqqq",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
+        ] {
+            let err = parse_recipients([valid.as_str(), unsupported]).expect_err(unsupported);
+            assert!(
+                matches!(err, CryptoError::InvalidRecipient { index: 1 }),
+                "{unsupported}: {err:?}"
+            );
+        }
     }
 
     #[test]
