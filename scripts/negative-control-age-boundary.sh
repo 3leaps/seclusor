@@ -162,13 +162,24 @@ elif m == "drop-node":
     del nodes[-1]
 elif m == "null-resolve":
     d["resolve"] = None
+elif m == "false-source":
+    d["packages"][0]["source"] = False
+elif m == "empty-source":
+    d["packages"][0]["source"] = ""
+elif m == "empty-name":
+    d["packages"][0]["name"] = ""
+elif m == "drop-members":
+    del d["workspace_members"]
+elif m == "unknown-member":
+    d["workspace_members"].append("path+file:///nowhere#ghost@0.0.0")
 else:
     sys.exit("unknown mutation " + m)
 json.dump(d, sys.stdout)
 '
 SH
 chmod +x "$reshape"
-for mutation in none drop-deps null-deps drop-source empty-nodes drop-node null-resolve; do
+for mutation in none drop-deps null-deps drop-source empty-nodes drop-node null-resolve \
+    false-source empty-source empty-name drop-members unknown-member; do
     want=2
     [ "$mutation" = none ] && want=0
     set +e

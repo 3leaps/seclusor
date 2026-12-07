@@ -17,8 +17,11 @@ seclusor-crypto's public API never exposes an age type; that is kept by the
 crate's design (age access is `pub(crate)`) and by review.
 
 The metadata is validated before it is evaluated: every package and resolve
-node must carry the fields the check reads, and the resolve graph must cover
-every package, so a truncated or reshaped document cannot read as a pass.
+node must carry well-typed, non-empty values for the fields the check reads,
+and the resolve graph must cover every package and workspace member, so a
+truncated or reshaped document cannot read as a pass. Internal consistency
+of cargo's own output (for example, declared dependencies against resolved
+edges) is trusted, not re-derived.
 
 Options:
   --root DIR    repository root to check (default: this repository)
@@ -101,8 +104,13 @@ def validated_graph(data: object) -> tuple[dict[str, dict], dict[str, list[str]]
     for pkg in packages_raw:
         _require(isinstance(pkg, dict), "package entry is not an object")
         for key in ("id", "name", "version", "manifest_path"):
-            _require(isinstance(pkg.get(key), str), f"package field {key!r}")
-        _require("source" in pkg, f"package {pkg['id']} has no 'source' field")
+            value = pkg.get(key)
+            _require(isinstance(value, str) and value, f"package field {key!r}")
+        source = pkg.get("source", ...)
+        _require(
+            source is None or (isinstance(source, str) and source),
+            f"package {pkg['id']} 'source' is not null or a non-empty string",
+        )
         _require(pkg["id"] not in packages, f"duplicate package {pkg['id']}")
         packages[pkg["id"]] = pkg
 
@@ -128,6 +136,13 @@ def validated_graph(data: object) -> tuple[dict[str, dict], dict[str, list[str]]
             targets.append(dep["pkg"])
         edges[node_id] = targets
     _require(set(edges) == set(packages), "resolve graph does not cover every package")
+    members = data.get("workspace_members")
+    _require(
+        isinstance(members, list)
+        and members
+        and all(isinstance(m, str) and m in edges for m in members),
+        "workspace_members missing, empty, or not all in the resolve graph",
+    )
     return packages, edges
 
 
