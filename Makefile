@@ -471,19 +471,19 @@ lint: ## Run linting (cargo clippy + goneat lint)
 	fi
 	@echo "[ok] Linting passed"
 
-check-windows: check-windows-msvc check-windows-gnu ## Run Windows target cargo checks (no link)
+check-windows: check-windows-msvc check-windows-gnu ## Run Windows target cargo checks, including tests (no link)
 	@echo "[ok] Windows target checks passed"
 
 check-windows-msvc: ## Windows target check: x86_64-pc-windows-msvc
 	@echo "Checking Windows target (x86_64-pc-windows-msvc)..."
 	rustup target add x86_64-pc-windows-msvc
-	RUSTFLAGS="-Dwarnings" $(CARGO) check --workspace --exclude seclusor-ffi --target x86_64-pc-windows-msvc
+	RUSTFLAGS="-Dwarnings" $(CARGO) check --workspace --exclude seclusor-ffi --all-targets --target x86_64-pc-windows-msvc
 	@echo "[ok] x86_64-pc-windows-msvc check passed"
 
 check-windows-gnu: ## Windows target check: x86_64-pc-windows-gnu
 	@echo "Checking Windows target (x86_64-pc-windows-gnu)..."
 	rustup target add x86_64-pc-windows-gnu
-	RUSTFLAGS="-Dwarnings" $(CARGO) check --workspace --exclude seclusor-ffi --target x86_64-pc-windows-gnu
+	RUSTFLAGS="-Dwarnings" $(CARGO) check --workspace --exclude seclusor-ffi --all-targets --target x86_64-pc-windows-gnu
 	@echo "[ok] x86_64-pc-windows-gnu check passed"
 
 msrv: ## Verify build with Minimum Supported Rust Version
