@@ -85,7 +85,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   refused with a distinct error that says the passphrase was not tried
   (`CryptoError::ScryptWorkFactorTooHigh`, a new variant), instead of
   `wrong passphrase or corrupted identity file` / `decryption failed`.
-  Existing files are unchanged and still open.
+  Files written by earlier seclusor releases open unless their work factor is
+  above 22, which earlier releases could write or accept on fast machines;
+  open those with the earlier release and re-protect them.
 
 ### Security
 

@@ -365,10 +365,12 @@ When decrypting with a passphrase-protected identity:
   not unlock the identity file with the supplied passphrase.
 - **`... uses scrypt work factor N, above the maximum of 22`** means the
   file asks for more passphrase-hashing work than seclusor accepts, so it
-  was refused before the passphrase was tried. seclusor writes work factor
-  18; a higher value comes from another tool's settings. Decrypt the
-  identity with the tool that wrote it, then protect the plaintext file
-  again with `keys age identity change-passphrase`.
+  was refused before the passphrase was tried. This release writes factor
+  18, but earlier seclusor releases chose the factor by timing the local
+  machine, so a fast machine could write a higher one; other age tools can
+  be configured to. Open the identity with the release or tool that wrote
+  it, then protect it again with this release's
+  `keys age identity change-passphrase`.
 - **`decryption failed`** means the identity unlocked successfully, but
   it does not match the ciphertext's recipient set.
 
