@@ -1506,7 +1506,7 @@ mod tests {
         let mut secrets = fixture_secrets();
         let identity = fixture_identity();
         let source_recipient = identity.to_public();
-        let target_identity = Identity::generate();
+        let target_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let target_recipient = target_identity.to_public();
 
         secrets

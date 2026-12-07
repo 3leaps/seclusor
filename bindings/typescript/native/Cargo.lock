@@ -1046,6 +1046,7 @@ dependencies = [
  "exacl",
  "libc",
  "seclusor-core",
+ "secrecy",
  "thiserror 2.0.18",
  "zeroize",
 ]
@@ -1054,7 +1055,6 @@ dependencies = [
 name = "seclusor-keyring"
 version = "0.2.3"
 dependencies = [
- "age",
  "seclusor-core",
  "seclusor-crypto",
  "secrecy",

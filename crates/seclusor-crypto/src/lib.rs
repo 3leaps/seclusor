@@ -5,6 +5,7 @@
 
 pub mod acl;
 mod error;
+mod keys;
 #[cfg(feature = "signing")]
 mod signing;
 
@@ -12,14 +13,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use age::secrecy::ExposeSecret;
-use age::secrecy::SecretString;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use seclusor_core::constants::{
     INLINE_CIPHERTEXT_PREFIX, MAX_BUNDLE_PLAINTEXT_BYTES, MAX_DECRYPT_PLAINTEXT_BYTES,
     MAX_INLINE_CIPHERTEXT_BYTES, MAX_INLINE_PLAINTEXT_BYTES,
 };
+use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
 const MAX_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
@@ -33,18 +33,19 @@ pub use signing::{
     SigningSecretKey, SIGNATURE_LEN, SIGNING_PUBLIC_KEY_LEN, SIGNING_SECRET_KEY_LEN,
 };
 
-/// Type alias for X25519 recipient.
-pub type Recipient = age::x25519::Recipient;
-
-/// Type alias for X25519 identity.
-pub type Identity = age::x25519::Identity;
+pub use keys::{Identity, Recipient, RecipientKind};
 
 /// Render an identity as plaintext string for identity-file persistence.
 pub fn identity_to_string(identity: &Identity) -> String {
-    identity.to_string().expose_secret().to_owned()
+    identity.to_secret_string().expose_secret().to_owned()
 }
 
-/// Parse recipient strings into X25519 recipients.
+/// Parse recipient strings into recipients.
+///
+/// Any entry that does not parse, including a recipient type seclusor does not
+/// support, is reported as [`CryptoError::InvalidRecipient`] with its index.
+/// Use [`Recipient::from_str`](std::str::FromStr::from_str) on a single value
+/// to get [`CryptoError::UnsupportedRecipientType`].
 pub fn parse_recipients<I, S>(recipients: I) -> Result<Vec<Recipient>>
 where
     I: IntoIterator<Item = S>,
@@ -56,6 +57,8 @@ where
         if recipient.is_empty() {
             return Err(CryptoError::InvalidRecipient { index });
         }
+        // Every parse failure, including a recognised-but-unsupported type,
+        // reports InvalidRecipient so list-parsing callers keep one error shape.
         let parsed_recipient = recipient
             .parse::<Recipient>()
             .map_err(|_| CryptoError::InvalidRecipient { index })?;
@@ -69,7 +72,7 @@ where
     Ok(parsed)
 }
 
-/// Parse identity strings into X25519 identities.
+/// Parse identity strings into identities.
 pub fn parse_identities<I, S>(identities: I) -> Result<Vec<Identity>>
 where
     I: IntoIterator<Item = S>,
@@ -138,9 +141,8 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
     }
     ensure_size_limit("plaintext", plaintext.len(), MAX_BUNDLE_PLAINTEXT_BYTES)?;
 
-    let encryptor =
-        age::Encryptor::with_recipients(recipients.iter().map(|r| r as &dyn age::Recipient))
-            .map_err(|_| CryptoError::EncryptionFailed)?;
+    let encryptor = age::Encryptor::with_recipients(recipients.iter().map(Recipient::as_age))
+        .map_err(|_| CryptoError::EncryptionFailed)?;
 
     let mut ciphertext = Vec::new();
     let mut writer = encryptor
@@ -286,6 +288,74 @@ pub fn decrypt_with_passphrase(ciphertext: &[u8], passphrase: &str) -> Result<Ve
     Ok(std::mem::take(&mut *out))
 }
 
+/// Append an ASCII-armored passphrase (scrypt) age encryption of `plaintext`
+/// to `out`.
+///
+/// Writes straight into `out`, so a caller can put a text header in front of
+/// the armor (protected identity files).
+pub fn encrypt_with_passphrase_armored_into(
+    out: &mut Vec<u8>,
+    plaintext: &[u8],
+    passphrase: &SecretString,
+) -> Result<()> {
+    ensure_size_limit("plaintext", plaintext.len(), MAX_BUNDLE_PLAINTEXT_BYTES)?;
+    let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(
+        passphrase.expose_secret().to_owned(),
+    ));
+    let armor_writer = age::armor::ArmoredWriter::wrap_output(out, age::armor::Format::AsciiArmor)
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+    let mut writer = encryptor
+        .wrap_output(armor_writer)
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+    writer
+        .write_all(plaintext)
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+    writer
+        .finish()
+        .and_then(|armor| armor.finish())
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+    Ok(())
+}
+
+/// Decrypt an ASCII-armored (or binary) passphrase age file into a fixed-size
+/// zeroizing buffer of `capacity` bytes.
+///
+/// The buffer never grows, so no plaintext is left behind in abandoned
+/// allocations. Plaintext that fills the buffer is refused
+/// (`SizeLimitExceeded`); every other failure is `DecryptionFailed`.
+pub fn decrypt_armored_with_passphrase_bounded(
+    armored: &[u8],
+    passphrase: &SecretString,
+    capacity: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let armored_reader = age::armor::ArmoredReader::new(armored);
+    let decryptor =
+        age::Decryptor::new_buffered(armored_reader).map_err(|_| CryptoError::DecryptionFailed)?;
+    let identity =
+        age::scrypt::Identity::new(SecretString::from(passphrase.expose_secret().to_owned()));
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|_| CryptoError::DecryptionFailed)?;
+    let mut buf = Zeroizing::new(vec![0u8; capacity]);
+    let mut total = 0usize;
+    loop {
+        if total == buf.len() {
+            return Err(CryptoError::SizeLimitExceeded {
+                kind: "passphrase-protected plaintext",
+                actual: total,
+                max: capacity.saturating_sub(1),
+            });
+        }
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => return Err(CryptoError::DecryptionFailed),
+        }
+    }
+    buf.truncate(total);
+    Ok(buf)
+}
+
 /// Encrypt a single inline value into `sec:age:v1:<base64>`.
 pub fn encrypt_inline_value(plaintext: &[u8], recipients: &[Recipient]) -> Result<String> {
     ensure_size_limit(
@@ -354,7 +424,7 @@ fn decrypt_with_limit_zeroizing(
     let decryptor =
         age::Decryptor::new_buffered(armored_reader).map_err(|_| CryptoError::DecryptionFailed)?;
     let mut reader = decryptor
-        .decrypt(identities.iter().map(|i| i as &dyn age::Identity))
+        .decrypt(identities.iter().map(Identity::as_age))
         .map_err(|_| CryptoError::DecryptionFailed)?;
 
     read_to_vec_with_limit_zeroizing(&mut reader, max_plaintext, ciphertext.len(), "plaintext")
@@ -596,6 +666,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_recipients_reports_unsupported_types_as_invalid_at_their_index() {
+        let valid = parsed_recipient().to_string();
+        for unsupported in [
+            "age1pq1qqqqqqqqqqqqqqqq",
+            "age1tag1qqqqqqqqqqqqqqqq",
+            "age1yubikey1qqqqqqqqqqqqqq",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
+        ] {
+            let err = parse_recipients([valid.as_str(), unsupported]).expect_err(unsupported);
+            assert!(
+                matches!(err, CryptoError::InvalidRecipient { index: 1 }),
+                "{unsupported}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn recipient_roundtrip_known_vector() {
         let recipient = parsed_recipient();
         let identity = parsed_identity();
@@ -652,7 +739,7 @@ mod tests {
     #[test]
     fn count_x25519_stanzas_matches_recipient_set() {
         let r1 = parsed_recipient();
-        let id2 = age::x25519::Identity::generate();
+        let id2 = Identity::generate(RecipientKind::Classic);
         let r2 = id2.to_public();
         let one = encrypt(b"one", std::slice::from_ref(&r1)).expect("encrypt one");
         assert_eq!(count_x25519_recipient_stanzas(&one).expect("count"), 1);
@@ -677,9 +764,8 @@ mod tests {
         {
             // age does not re-wrap existing binary ciphertext as armor via Encryptor;
             // armor an independent encrypt through ArmoredWriter instead.
-            let encryptor =
-                age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-                    .expect("recipients");
+            let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient.as_age()))
+                .expect("recipients");
             let armor_writer = age::armor::ArmoredWriter::wrap_output(
                 &mut armored,
                 age::armor::Format::AsciiArmor,
@@ -706,7 +792,7 @@ mod tests {
     #[test]
     fn wrong_identity_fails_without_leaking_plaintext() {
         let recipient = parsed_recipient();
-        let wrong_identity = age::x25519::Identity::generate();
+        let wrong_identity = Identity::generate(RecipientKind::Classic);
         let plaintext = b"supersecret-plaintext";
 
         let ciphertext = encrypt(plaintext, &[recipient]).expect("encrypt should succeed");

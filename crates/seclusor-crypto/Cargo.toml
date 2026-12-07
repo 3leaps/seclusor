@@ -17,6 +17,7 @@ age = { workspace = true, features = ["armor"] }
 base64 = { workspace = true }
 ed25519-dalek = { version = "3", optional = true, default-features = false, features = ["zeroize"] }
 getrandom = { version = "0.4", optional = true }
+secrecy = "0.10"
 seclusor-core = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true, features = ["derive"] }

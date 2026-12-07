@@ -672,25 +672,15 @@ mod tests {
 
     #[test]
     fn mutate_bundle_refuses_ascii_armored_scrypt() {
-        use age::secrecy::SecretString;
-        use std::io::Write;
-
         let secrets = plain_secrets();
         let plaintext = serialize_canonical_json(&secrets).expect("serialize");
-        let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(
-            "test-passphrase-not-a-secret".to_owned(),
-        ));
         let mut armored = Vec::new();
-        {
-            let armor_writer = age::armor::ArmoredWriter::wrap_output(
-                &mut armored,
-                age::armor::Format::AsciiArmor,
-            )
-            .expect("armor");
-            let mut writer = encryptor.wrap_output(armor_writer).expect("wrap");
-            writer.write_all(&plaintext).expect("write");
-            writer.finish().and_then(|a| a.finish()).expect("finish");
-        }
+        seclusor_crypto::encrypt_with_passphrase_armored_into(
+            &mut armored,
+            &plaintext,
+            &secrecy::SecretString::from("test-passphrase-not-a-secret"),
+        )
+        .expect("armored scrypt");
         assert!(std::str::from_utf8(&armored)
             .unwrap()
             .contains("BEGIN AGE ENCRYPTED FILE"));
