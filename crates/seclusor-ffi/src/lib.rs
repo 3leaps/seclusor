@@ -1469,7 +1469,8 @@ mod tests {
         let old_recipient = old_identity.to_public().to_string();
         write_identity_file(&old_identity_file, TEST_IDENTITY);
 
-        let new_identity = seclusor_crypto::Identity::generate();
+        let new_identity =
+            seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let new_identity_text = seclusor_crypto::identity_to_string(&new_identity);
         write_identity_file(&new_identity_file, &new_identity_text);
         let new_recipient = new_identity.to_public().to_string();
@@ -1763,7 +1764,7 @@ mod tests {
         let ciphertext =
             seclusor_codec::encrypt_bundle(&secrets, &[identity.to_public()]).expect("encrypt");
 
-        let wrong = seclusor_crypto::Identity::generate();
+        let wrong = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let dir = tempfile::tempdir().expect("temp");
         let path = dir.path().join("wrong.txt");
         write_identity_file(&path, &seclusor_crypto::identity_to_string(&wrong));

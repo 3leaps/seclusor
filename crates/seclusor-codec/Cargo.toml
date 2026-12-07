@@ -16,5 +16,5 @@ thiserror = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-age = { workspace = true, features = ["armor"] }
+secrecy = "0.10"
 tempfile = "3"

@@ -1553,7 +1553,9 @@ mod tests {
         let wrong_identity_file = dir.path().join("wrong-identity.txt");
         let secrets = fixture_secrets();
         write_secrets_file(&input, &secrets, true).expect("write input");
-        let wrong_identity = seclusor_crypto::identity_to_string(&Identity::generate());
+        let wrong_identity = seclusor_crypto::identity_to_string(&Identity::generate(
+            seclusor_crypto::RecipientKind::Classic,
+        ));
         write_identity_file(&wrong_identity_file, &wrong_identity);
 
         handle_bundle_encrypt(BundleEncryptArgs {
@@ -2184,7 +2186,9 @@ mod tests {
         let wrong_identity_file = dir.path().join("wrong-identity.txt");
         let secrets = fixture_secrets();
         write_secrets_file(&input, &secrets, true).expect("write input");
-        let wrong_identity = seclusor_crypto::identity_to_string(&Identity::generate());
+        let wrong_identity = seclusor_crypto::identity_to_string(&Identity::generate(
+            seclusor_crypto::RecipientKind::Classic,
+        ));
         write_identity_file(&wrong_identity_file, &wrong_identity);
 
         handle_bundle_encrypt(BundleEncryptArgs {

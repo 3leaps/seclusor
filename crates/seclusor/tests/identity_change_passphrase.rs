@@ -209,7 +209,7 @@ fn selector_is_required_and_exclusive() {
         .expect("run");
     assert_eq!(output.status.code(), Some(2));
 
-    let recipient = seclusor_crypto::Identity::generate()
+    let recipient = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic)
         .to_public()
         .to_string();
     let output = bin()

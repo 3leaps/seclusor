@@ -58,6 +58,19 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `--force`, group and other permission bits are tightened to owner-only with a
   `stderr` notice while stricter owner-only modes are preserved, and path
   aliasing against `--input` or `--recipient-file` is rejected.
+- **Breaking (Rust API):** `seclusor_crypto::Recipient` and
+  `seclusor_crypto::Identity` (re-exported by `seclusor-keyring`) are now
+  seclusor-owned types instead of aliases of the `age` crate's X25519 types,
+  and no public signature exposes an `age` type. `Identity::generate` takes a
+  `RecipientKind` (`RecipientKind::Classic` for X25519 keys);
+  `Identity::to_secret_string` returns the secret encoding. Recipients compare,
+  hash and order by their canonical encoding. Recipient types seclusor does
+  not support (hybrid, tagged, plugin, ssh) are refused with
+  `CryptoError::UnsupportedRecipientType`, which names the type. Only
+  `seclusor-crypto` depends on `age`; `seclusor-crypto` adds
+  `encrypt_with_passphrase_armored_into` and
+  `decrypt_armored_with_passphrase_bounded`. CLI, file formats, FFI, Go and
+  TypeScript behaviour are unchanged.
 
 ### Security
 

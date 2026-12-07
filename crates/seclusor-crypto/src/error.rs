@@ -18,6 +18,14 @@ pub enum CryptoError {
     #[error("invalid recipient at index {index}")]
     InvalidRecipient { index: usize },
 
+    /// A recipient was recognised as a type seclusor does not support.
+    #[error("unsupported recipient type at index {index}: {kind}")]
+    UnsupportedRecipientType { index: usize, kind: &'static str },
+
+    /// A recipient kind name was not one this build supports.
+    #[error("unsupported recipient kind {kind:?}")]
+    UnsupportedRecipientKind { kind: String },
+
     /// An identity string could not be parsed.
     #[error("invalid identity at index {index}")]
     InvalidIdentity { index: usize },

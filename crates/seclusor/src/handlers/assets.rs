@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn asset_sign_and_verify_roundtrip_with_public_key() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let identity = seclusor_crypto::Identity::generate();
+        let identity = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let recipient = identity.to_public();
         let identity_path = dir.path().join("identity.txt");
         write_identity_file(

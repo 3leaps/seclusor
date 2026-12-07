@@ -366,7 +366,7 @@ mod tests {
     fn signing_generate_writes_protected_key_file() {
         let dir = tempfile::tempdir().expect("temp dir");
         let output = dir.path().join("signing.key.age");
-        let identity = seclusor_crypto::Identity::generate();
+        let identity = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let recipient = identity.to_public();
 
         handle_signing_generate(SigningGenerateArgs {
@@ -459,7 +459,7 @@ mod tests {
     fn plaintext_fixture(dir: &Path) -> (PathBuf, seclusor_crypto::Identity) {
         let id_dir = dir.join("id");
         fs::create_dir(&id_dir).expect("id dir");
-        let identity = seclusor_crypto::Identity::generate();
+        let identity = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let path = id_dir.join("identity.txt");
         write_private(
             &path,
@@ -629,8 +629,8 @@ mod tests {
         fs::remove_file(&big).unwrap();
 
         // Mislabeled header: the comment names a key the file does not hold.
-        let other = seclusor_crypto::Identity::generate();
-        let owned = seclusor_crypto::Identity::generate();
+        let other = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let owned = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let mislabeled = id_dir.join("mislabeled.txt");
         let mislabeled_bytes = format!(
             "# public key: {}\n{}\n",

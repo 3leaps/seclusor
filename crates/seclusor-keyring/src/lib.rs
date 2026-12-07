@@ -18,7 +18,7 @@ use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 
 pub use error::{KeyringError, Result};
-pub use seclusor_crypto::{Identity, Recipient};
+pub use seclusor_crypto::{Identity, Recipient, RecipientKind};
 
 /// Default environment variable used for recipient discovery.
 pub const DEFAULT_RECIPIENTS_ENV_VAR: &str = "SECLUSOR_RECIPIENTS";
@@ -59,7 +59,7 @@ pub struct RecipientDiscoveryOptions {
 
 /// Generate a new X25519 age identity and recipient pair.
 pub fn generate_identity() -> GeneratedIdentity {
-    let identity = Identity::generate();
+    let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
     let recipient = identity.to_public();
     GeneratedIdentity {
         identity: seclusor_crypto::identity_to_string(&identity),
@@ -138,19 +138,7 @@ fn format_protected_identity_file(
     // Encrypt the inner identity content with passphrase, writing directly
     // to an armored output so the file is ASCII-safe and contains the
     // BEGIN AGE ENCRYPTED FILE marker for detection.
-    let encryptor = age::Encryptor::with_user_passphrase(secrecy::SecretString::from(
-        passphrase.expose_secret().to_owned(),
-    ));
-    let armor_writer =
-        age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)
-            .map_err(encryption_failed)?;
-    let mut encrypt_writer = encryptor
-        .wrap_output(armor_writer)
-        .map_err(encryption_failed)?;
-    encrypt_writer.write_all(inner).map_err(encryption_failed)?;
-    encrypt_writer
-        .finish()
-        .and_then(|armor| armor.finish())
+    seclusor_crypto::encrypt_with_passphrase_armored_into(&mut out, inner, passphrase)
         .map_err(encryption_failed)?;
     Ok(out)
 }
@@ -218,32 +206,14 @@ fn decrypt_protected_identity_bytes(
         .ok_or(KeyringError::ProtectedIdentityDecryptFailed)?;
     let armored = &raw[armor_start..];
 
-    let decrypted = {
-        let armored_reader = age::armor::ArmoredReader::new(armored.as_bytes());
-        let decryptor = age::Decryptor::new_buffered(armored_reader)
-            .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
-        let pp_identity =
-            age::scrypt::Identity::new(SecretString::from(passphrase.expose_secret().to_owned()));
-        let mut reader = decryptor
-            .decrypt(std::iter::once(&pp_identity as &dyn age::Identity))
-            .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
-        // Fixed-size zeroizing buffer: the plaintext is always shorter than the
-        // armored ciphertext, so it never grows (no abandoned reallocations).
-        let mut buf = Zeroizing::new(vec![0u8; raw_bytes.len()]);
-        let mut total = 0usize;
-        loop {
-            if total == buf.len() {
-                return Err(KeyringError::ProtectedIdentityDecryptFailed);
-            }
-            match reader.read(&mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(_) => return Err(KeyringError::ProtectedIdentityDecryptFailed),
-            }
-        }
-        buf.truncate(total);
-        buf
-    };
+    // Fixed-size zeroizing buffer: the plaintext is always shorter than the
+    // armored ciphertext, so it never grows (no abandoned reallocations).
+    let decrypted = seclusor_crypto::decrypt_armored_with_passphrase_bounded(
+        armored.as_bytes(),
+        passphrase,
+        raw_bytes.len(),
+    )
+    .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
 
     // Validate in place so the only owned copy is itself zeroizing.
     let inner =
@@ -1472,7 +1442,9 @@ mod tests {
 
     #[test]
     fn parse_recipient_file_contents_handles_comments_and_blank_lines() {
-        let recipient = Identity::generate().to_public().to_string();
+        let recipient = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         let contents = format!("# comment\n\n{recipient}\n");
         let recipients = parse_recipient_file_contents(&contents).expect("parse should work");
         assert_eq!(recipients.len(), 1);
@@ -1481,7 +1453,9 @@ mod tests {
 
     #[test]
     fn parse_recipient_file_contents_reports_line_number() {
-        let valid = Identity::generate().to_public().to_string();
+        let valid = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         let err = parse_recipient_file_contents(&format!("{valid}\nnot-a-recipient"))
             .expect_err("parse should fail");
         assert!(matches!(
@@ -1507,8 +1481,12 @@ mod tests {
     fn discover_recipients_from_env_var_parses_delimiters() {
         let _guard = env_lock().lock().expect("lock env");
         let env_var = "SECLUSOR_RECIPIENTS_TEST_D4A_PARSE";
-        let r1 = Identity::generate().to_public().to_string();
-        let r2 = Identity::generate().to_public().to_string();
+        let r1 = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
+        let r2 = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         std::env::set_var(env_var, format!("{r1},{r2}\n{r1}"));
 
         let recipients = discover_recipients_from_env_var(env_var).expect("env parse should work");
@@ -1521,8 +1499,12 @@ mod tests {
     fn discover_recipients_combines_sources_and_dedupes() {
         let _guard = env_lock().lock().expect("lock env");
         let env_var = "SECLUSOR_RECIPIENTS_TEST_D4A_DEDUPE";
-        let r1 = Identity::generate().to_public().to_string();
-        let r2 = Identity::generate().to_public().to_string();
+        let r1 = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
+        let r2 = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         let dir = tempfile::tempdir().expect("temp dir");
         let file_path = dir.path().join("recipients.txt");
         fs::write(&file_path, format!("# file list\n{r1}\n")).expect("write file");
@@ -1725,9 +1707,9 @@ mod tests {
 
     #[test]
     fn rekey_bundle_ciphertext_rotates_recipient_set() {
-        let old_identity = Identity::generate();
+        let old_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let old_recipient = old_identity.to_public();
-        let new_identity = Identity::generate();
+        let new_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let new_recipient = new_identity.to_public();
         let plaintext = b"bundle secret payload";
 
@@ -1754,9 +1736,9 @@ mod tests {
 
     #[test]
     fn rekey_inline_document_rotates_inline_values_only() {
-        let old_identity = Identity::generate();
+        let old_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let old_recipient = old_identity.to_public();
-        let new_identity = Identity::generate();
+        let new_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let new_recipient = new_identity.to_public();
         let secrets = fixture_rekey_document(&old_recipient);
 
@@ -1800,7 +1782,9 @@ mod tests {
 
     #[test]
     fn parse_public_key_comment_is_case_insensitive() {
-        let pk = Identity::generate().to_public().to_string();
+        let pk = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         assert_eq!(
             parse_public_key_from_identity_header(&format!("# public key: {pk}\n")),
             Some(pk.clone())
@@ -1916,7 +1900,9 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
 
-        let other = Identity::generate().to_public().to_string();
+        let other = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         let missing = find_identity_path_by_public_key(&other).expect_err("missing");
         assert!(matches!(missing, KeyringError::IdentityPublicKeyNotFound));
 
@@ -2002,8 +1988,12 @@ mod tests {
     fn public_key_metadata_stops_before_secret_body() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("identity.txt");
-        let real = Identity::generate().to_public().to_string();
-        let decoy = Identity::generate().to_public().to_string();
+        let real = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
+        let decoy = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         // Body appears before a decoy public-key comment; metadata reader must
         // stop at the body and must not treat the trailing decoy as metadata.
         let contents = format!(
@@ -2071,7 +2061,9 @@ mod tests {
 
         // Real identity A, but header advertises unrelated public key B.
         let real = generate_identity();
-        let decoy = Identity::generate().to_public().to_string();
+        let decoy = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         fs::write(&path, format!("# public key: {decoy}\n{}\n", real.identity))
             .expect("write mislabeled");
         #[cfg(unix)]
@@ -2125,7 +2117,9 @@ mod tests {
     fn public_key_metadata_finds_key_in_leading_comments_only() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("identity.txt");
-        let pk = Identity::generate().to_public().to_string();
+        let pk = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         fs::write(
             &path,
             format!("# Public key: {pk}\nAGE-SECRET-KEY-1NOTAREALKEY000000000000000000000000000000000000000000000000\n"),
@@ -2165,7 +2159,9 @@ mod tests {
         let identities = cfg.join("identities");
         fs::create_dir_all(&identities).expect("mkdir identities");
 
-        let pk = Identity::generate().to_public().to_string();
+        let pk = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         // Non-candidate name at config root must be ignored.
         let notes = cfg.join("notes.txt");
         fs::write(&notes, format!("# public key: {pk}\n")).expect("write notes");
@@ -2191,7 +2187,9 @@ mod tests {
         );
 
         // identities/ still accepts arbitrary non-hidden names.
-        let other_pk = Identity::generate().to_public().to_string();
+        let other_pk = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
         let nested = identities.join("ops-key");
         fs::write(&nested, format!("# public key: {other_pk}\n")).expect("write nested");
         #[cfg(unix)]
@@ -2222,7 +2220,9 @@ mod tests {
         let cfg = dir.path().join("seclusor");
         let identities = cfg.join("identities");
         fs::create_dir_all(&identities).expect("mkdir");
-        let pk = Identity::generate().to_public().to_string();
+        let pk = Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
 
         let z = identities.join("z.txt");
         let a = identities.join("a.txt");
@@ -2292,7 +2292,7 @@ mod tests {
 
     #[test]
     fn passphrase_change_protected_to_protected_keeps_recipient_and_revokes_nothing() {
-        let identity = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let original = protected_identity_bytes(&[&identity], "old-pass-alpha");
 
         let prepared = prepare_identity_passphrase_change(
@@ -2334,8 +2334,8 @@ mod tests {
 
     #[test]
     fn passphrase_change_plaintext_to_protected_preserves_multi_identity_order() {
-        let first = Identity::generate();
-        let second = Identity::generate();
+        let first = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let second = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let text = plaintext_identity_text(&[&first, &second]);
 
         let prepared = prepare_identity_passphrase_change(
@@ -2373,7 +2373,7 @@ mod tests {
 
     #[test]
     fn passphrase_change_refuses_bad_channel_combinations_before_crypto() {
-        let identity = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let plaintext = plaintext_identity_text(&[&identity]);
 
         assert!(matches!(
@@ -2417,7 +2417,7 @@ mod tests {
 
     #[test]
     fn passphrase_change_wrong_current_passphrase_fails_closed_without_leak() {
-        let identity = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let original = protected_identity_bytes(&[&identity], "right-pass-delta");
         let err = change_err(&original, Some("wrong-pass-echo"), "new-pass-foxtrot");
         assert!(matches!(err, KeyringError::ProtectedIdentityDecryptFailed));
@@ -2429,8 +2429,8 @@ mod tests {
 
     #[test]
     fn passphrase_change_refuses_mislabeled_headers() {
-        let identity = Identity::generate();
-        let other = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let other = Identity::generate(seclusor_crypto::RecipientKind::Classic);
 
         // Plaintext: inner `# public key:` names a key the file does not hold.
         let mislabeled = format!(
@@ -2480,8 +2480,8 @@ mod tests {
 
     #[test]
     fn passphrase_change_header_validation_is_strict() {
-        let identity = Identity::generate();
-        let other = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let other = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let secret = seclusor_crypto::identity_to_string(&identity);
         let held = identity.to_public().to_string();
 
@@ -2530,7 +2530,7 @@ mod tests {
     #[test]
     fn passphrase_change_refuses_output_over_protected_cap() {
         // Plaintext that fits the input cap but cannot be re-protected under it.
-        let identity = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let mut text = plaintext_identity_text(&[&identity]);
         while text.len() < MAX_PROTECTED_IDENTITY_FILE_BYTES - 64 {
             text.push_str("# padding comment line ............................\n");
@@ -2543,7 +2543,7 @@ mod tests {
 
     #[test]
     fn prepared_passphrase_change_debug_is_redacted() {
-        let identity = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let text = plaintext_identity_text(&[&identity]);
         let prepared = prepare_identity_passphrase_change(
             text.as_bytes(),

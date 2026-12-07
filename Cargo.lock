@@ -1197,9 +1197,9 @@ dependencies = [
 name = "seclusor-codec"
 version = "0.2.3"
 dependencies = [
- "age",
  "seclusor-core",
  "seclusor-crypto",
+ "secrecy",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -1226,6 +1226,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "seclusor-core",
+ "secrecy",
  "tempfile",
  "thiserror 2.0.18",
  "zeroize",
@@ -1248,7 +1249,6 @@ dependencies = [
 name = "seclusor-keyring"
 version = "0.2.3"
 dependencies = [
- "age",
  "exacl",
  "seclusor-core",
  "seclusor-crypto",

@@ -1454,7 +1454,7 @@ mod tests {
     #[test]
     fn signing_key_file_roundtrip() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let identity = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let recipient = identity.to_public();
         let path = dir.path().join("signing.key.age");
         let generated =
@@ -1489,7 +1489,7 @@ mod tests {
         )
         .expect("set inheritable ACL");
         let path = dir.path().join("signing.key.age");
-        let recipient = Identity::generate().to_public();
+        let recipient = Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public();
         generate_signing_key_file(&path, &[recipient])
             .expect("generation should clear inherited ACL");
         assert!(exacl::getfacl(&path, None).expect("read ACL").is_empty());
@@ -1498,7 +1498,7 @@ mod tests {
     #[test]
     fn malformed_signing_key_file_uses_key_file_error_class() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let identity = Identity::generate();
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let recipient = identity.to_public();
         let path = dir.path().join("signing.key.age");
         let plaintext = br#"{"schema":"seclusor.signing-key.v1","algorithm":"Ed25519","secret_key":"not valid!"}"#;
