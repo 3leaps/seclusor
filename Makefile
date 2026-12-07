@@ -565,7 +565,7 @@ check-child-env: ## Static guard: child env mutations only at ChildEnv chokepoin
 	@echo "Proving the child-env guard rejects bypasses..."
 	./scripts/negative-control-child-env-guard.sh
 
-check-age-boundary: ## Static guard: only seclusor-crypto depends on age; its public API does not expose age
+check-age-boundary: ## Static guard: only seclusor-crypto depends on the age crate (resolved graph, all features)
 	@echo "Checking age crate boundary..."
 	python3 scripts/check-age-boundary.py
 	@echo "Proving the age boundary guard rejects bypasses..."

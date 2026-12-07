@@ -103,13 +103,16 @@ mv "$tmp/crypto.toml" "$ws/crates/seclusor-crypto/Cargo.toml"
 run_ws "seclusor-crypto no longer depends on age" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
-sed 's/pub(crate) fn as_age(/pub fn as_age(/' "$ws/crates/seclusor-crypto/src/keys.rs" >"$tmp/keys.rs"
-if cmp -s "$tmp/keys.rs" "$ws/crates/seclusor-crypto/src/keys.rs"; then
-    log "could not widen as_age in the scratch copy"
-    exit 2
-fi
-mv "$tmp/keys.rs" "$ws/crates/seclusor-crypto/src/keys.rs"
-run_ws "seclusor-crypto widens as_age to pub" 1 "$ws" --unlocked
+printf '\n[dependencies.upstream]\npackage = "age"\nversion = "0.11"\noptional = true\n' >>"$ws/crates/seclusor-keyring/Cargo.toml"
+run_ws "optional (feature-gated) renamed dependency" 1 "$ws" --unlocked
+
+ws="$(fresh_copy)"
+rm -rf "$tmp/shadow"
+mkdir -p "$tmp/shadow/src"
+printf '[package]\nname = "seclusor-crypto"\nversion = "9.9.9"\nedition = "2021"\n\n[dependencies]\nage = "0.11"\n' >"$tmp/shadow/Cargo.toml"
+printf 'pub use age;\n' >"$tmp/shadow/src/lib.rs"
+printf '\n[dependencies.shadow]\npackage = "seclusor-crypto"\npath = "%s"\n' "$tmp/shadow" >>"$ws/crates/seclusor-keyring/Cargo.toml"
+run_ws "look-alike seclusor-crypto at another path" 1 "$ws" --unlocked
 
 # --- the check cannot run (exit 2) ------------------------------------------
 ws="$(fresh_copy)"
@@ -118,94 +121,62 @@ run_ws "locked run with a stale lockfile" 2 "$ws"
 
 run_ws "missing workspace root" 2 "$tmp/does-not-exist"
 
-set +e
-CARGO="$tmp/no-such-cargo" python3 "$GUARD" >/dev/null 2>&1
-rc=$?
-set -e
-check_rc "cargo not runnable" 2 "$rc"
-
-set +e
-CARGO=false python3 "$GUARD" >/dev/null 2>&1
-rc=$?
-set -e
-check_rc "cargo metadata fails" 2 "$rc"
-
-set +e
-CARGO=echo python3 "$GUARD" >/dev/null 2>&1
-rc=$?
-set -e
-check_rc "cargo metadata output is not JSON" 2 "$rc"
-
-fake_cargo="$tmp/fake-cargo"
-printf '#!/bin/sh\nprintf %%s %s\n' "'{\"packages\":[{}],\"resolve\":{\"nodes\":[{}]}}'" >"$fake_cargo"
-chmod +x "$fake_cargo"
-set +e
-CARGO="$fake_cargo" python3 "$GUARD" >/dev/null 2>&1
-rc=$?
-set -e
-check_rc "cargo metadata has an unexpected shape" 2 "$rc"
-
 ws="$(fresh_copy)"
-rm -rf "$ws/crates/seclusor-crypto/src"
-mkdir -p "$ws/crates/seclusor-crypto/src"
-run_ws "no seclusor-crypto sources to scan" 2 "$ws" --unlocked
+rm "$ws/crates/seclusor-crypto/Cargo.toml"
+run_ws "seclusor-crypto manifest missing" 2 "$ws" --unlocked
 
-# --- seclusor-crypto public surface (fixtures) ------------------------------
-scan_case() {
-    local name="$1" want="$2" content="$3"
-    local f="$tmp/case.rs"
-    printf '%s\n' "$content" >"$f"
+run_cargo() {
+    local name="$1" want="$2" cargo="$3"
     set +e
-    python3 "$GUARD" --scan-source "$f" >/dev/null 2>&1
+    CARGO="$cargo" python3 "$GUARD" >/dev/null 2>&1
     local rc=$?
     set -e
     check_rc "$name" "$want" "$rc"
 }
 
-scan_case "pub use age" 1 'pub use age;'
-scan_case "pub use age path" 1 'pub use age::x25519::Identity;'
-scan_case "pub use group alias" 1 'pub use { age as upstream };'
-scan_case "pub use split across lines" 1 'pub use age
-    :: x25519;'
-scan_case "pub use with comment inside path" 1 'pub use age /* hidden */ :: x25519;'
-scan_case "pub use raw identifier" 1 'pub use r#age::x25519;'
-scan_case "pub extern crate" 1 'pub extern crate age;'
-scan_case "pub fn return type" 1 'pub fn f() -> age::x25519::Identity { todo!() }'
-scan_case "pub fn global path param" 1 'pub fn f(r: &dyn ::age::Recipient) {}'
-scan_case "pub fn impl-trait global path" 1 'pub fn f(r: impl ::age::Recipient) {}'
-scan_case "pub type alias" 1 'pub type Key = age::x25519::Recipient;'
-scan_case "pub generic const" 1 'pub const K: Option<age::x25519::Identity> = None;'
-scan_case "pub struct field" 1 'pub struct S { pub inner: age::x25519::Identity }'
-scan_case "pub tuple struct" 1 'pub struct S(pub age::x25519::Identity);'
-scan_case "pub enum variant payload" 1 'pub enum E { A(u8), B(age::x25519::Identity) }'
-scan_case "pub trait method signature" 1 'pub trait T { fn key(&self) -> age::x25519::Identity; }'
+run_cargo "cargo not runnable" 2 "$tmp/no-such-cargo"
+run_cargo "cargo metadata fails" 2 false
+run_cargo "cargo metadata output is not JSON" 2 echo
 
-scan_case "pub(crate) accessor" 0 'pub(crate) fn as_age(&self) -> &dyn age::Recipient { todo!() }'
-scan_case "pub(super) item" 0 'pub(super) use age::x25519;'
-scan_case "line comment" 0 '// pub use age;'
-scan_case "block comment" 0 '/* pub use age::x25519; /* nested */ */'
-scan_case "string literal" 0 'pub const S: &str = "pub use age::x25519";'
-scan_case "raw string literal" 0 'pub const S: &str = r#"age::x25519 "quoted""#;'
-scan_case "function named age" 0 'pub fn age() -> u8 { 0 }'
-scan_case "local module named age" 0 'pub use crate::age::Thing;'
-scan_case "associated item named age" 0 'pub fn f() -> <T as Tr>::age { todo!() }'
-scan_case "age only in a pub fn body" 0 'pub fn f() { let _ = age::x25519::Identity::generate(); }'
-scan_case "lifetimes and char literals" 0 "pub fn f<'a>(x: &'a str) -> char { let _ = x; '\"' }"
-
-scan_case "unterminated string" 2 'pub const S: &str = "age::x25519;'
-scan_case "unterminated block comment" 2 '/* pub use age;'
-printf 'pub use \377age;\n' >"$tmp/not-utf8.rs"
-set +e
-python3 "$GUARD" --scan-source "$tmp/not-utf8.rs" >/dev/null 2>&1
-rc=$?
-set -e
-check_rc "source file is not UTF-8" 2 "$rc"
-
-set +e
-python3 "$GUARD" --scan-source "$tmp/missing.rs" >/dev/null 2>&1
-rc=$?
-set -e
-check_rc "missing source file" 2 "$rc"
+# Real metadata from this tree passes; each reshaping of it must refuse (2).
+real_cargo="$(command -v cargo)"
+reshape="$tmp/reshape-cargo"
+cat >"$reshape" <<SH
+#!/bin/sh
+"$real_cargo" "\$@" | python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+m = os.environ["NC_MUTATION"]
+nodes = d["resolve"]["nodes"]
+if m == "none":
+    pass
+elif m == "drop-deps":
+    del nodes[0]["deps"]
+elif m == "null-deps":
+    nodes[0]["deps"] = None
+elif m == "drop-source":
+    del d["packages"][0]["source"]
+elif m == "empty-nodes":
+    d["resolve"]["nodes"] = []
+elif m == "drop-node":
+    del nodes[-1]
+elif m == "null-resolve":
+    d["resolve"] = None
+else:
+    sys.exit("unknown mutation " + m)
+json.dump(d, sys.stdout)
+'
+SH
+chmod +x "$reshape"
+for mutation in none drop-deps null-deps drop-source empty-nodes drop-node null-resolve; do
+    want=2
+    [ "$mutation" = none ] && want=0
+    set +e
+    NC_MUTATION="$mutation" CARGO="$reshape" python3 "$GUARD" >/dev/null 2>&1
+    rc=$?
+    set -e
+    check_rc "metadata reshaped: $mutation" "$want" "$rc"
+done
 
 if [ "$status" -ne 0 ]; then
     log "one or more negative controls FAILED"
