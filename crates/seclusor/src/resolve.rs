@@ -150,6 +150,109 @@ fn prompt_passphrase_interactive(prompt: &str, no_console_msg: &str) -> CliResul
     normalize_passphrase_line_ending(value, "passphrase must not be empty")
 }
 
+/// One passphrase input channel.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PassphraseChannel<'a> {
+    Prompt,
+    Env(&'a str),
+    File(&'a Path),
+    Stdin,
+}
+
+/// User-facing wording for one passphrase role (generic, current, new).
+///
+/// Every channel error names the role so two-passphrase commands never leave
+/// the operator guessing which input failed.
+pub(crate) struct PassphraseLabels {
+    pub(crate) prompt: &'static str,
+    pub(crate) enter_prompt: &'static str,
+    pub(crate) confirm_prompt: &'static str,
+    pub(crate) confirm_failed: &'static str,
+    pub(crate) mismatch: &'static str,
+    pub(crate) env_label: &'static str,
+    pub(crate) file_not_utf8: &'static str,
+    pub(crate) file_empty: &'static str,
+    pub(crate) stdin_empty: &'static str,
+}
+
+pub(crate) const GENERIC_PASSPHRASE_LABELS: PassphraseLabels = PassphraseLabels {
+    prompt: "Passphrase: ",
+    enter_prompt: "Enter passphrase: ",
+    confirm_prompt: "Confirm passphrase: ",
+    confirm_failed: "failed to read passphrase confirmation",
+    mismatch: "passphrases do not match",
+    env_label: "passphrase",
+    file_not_utf8: "passphrase file is not valid UTF-8",
+    file_empty: "passphrase file is empty",
+    stdin_empty: "passphrase from stdin is empty",
+};
+
+/// Read one passphrase from `channel`.
+///
+/// Line-ending normalization follows the existing channel contract: prompt,
+/// file and stdin are normalized; the environment channel is taken verbatim.
+/// `confirm` asks twice on the interactive prompt only.
+pub(crate) fn read_passphrase_channel(
+    channel: PassphraseChannel<'_>,
+    labels: &PassphraseLabels,
+    confirm: bool,
+    no_console_msg: &str,
+) -> CliResult<SecretString> {
+    match channel {
+        PassphraseChannel::Prompt => {
+            let prompt = if confirm {
+                labels.enter_prompt
+            } else {
+                labels.prompt
+            };
+            let pp = prompt_passphrase_interactive(prompt, no_console_msg)?;
+            if confirm {
+                // Confirmation uses the same console preflight; surface a distinct
+                // message if the second read fails closed.
+                let pp2 =
+                    prompt_passphrase_interactive(labels.confirm_prompt, labels.confirm_failed)?;
+                if pp.expose_secret() != pp2.expose_secret() {
+                    return Err(CliError::Message(labels.mismatch.to_string()));
+                }
+            }
+            Ok(pp)
+        }
+        PassphraseChannel::Env(var_name) => {
+            let label = labels.env_label;
+            let pp = SecretString::from(std::env::var(var_name).map_err(|_| {
+                CliError::Message(format!(
+                    "{label} environment variable {var_name} is not set"
+                ))
+            })?);
+            if pp.expose_secret().is_empty() {
+                return Err(CliError::Message(format!(
+                    "{label} environment variable {var_name} is set but empty"
+                )));
+            }
+            Ok(pp)
+        }
+        PassphraseChannel::File(path) => {
+            seclusor_crypto::assert_secure_permissions(path)?;
+            assert_file_owned_by_current_user(path)?;
+            // Read file bytes and use only the first line.
+            let bytes = zeroize::Zeroizing::new(fs::read(path)?);
+            let first_newline = bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(bytes.len());
+            let line_bytes = &bytes[..first_newline];
+            let line_str = std::str::from_utf8(line_bytes)
+                .map_err(|_| CliError::Message(labels.file_not_utf8.to_string()))?;
+            normalize_passphrase_line_ending(line_str.to_owned(), labels.file_empty)
+        }
+        PassphraseChannel::Stdin => {
+            let mut value = String::new();
+            std::io::stdin().read_line(&mut value)?;
+            normalize_passphrase_line_ending(value, labels.stdin_empty)
+        }
+    }
+}
+
 /// Resolve a passphrase from the configured input channel.
 ///
 /// Returns `None` if no passphrase flags are set. When `confirm` is true
@@ -158,63 +261,24 @@ pub(crate) fn resolve_passphrase(
     args: &PassphraseArgs,
     confirm: bool,
 ) -> CliResult<Option<SecretString>> {
-    if args.passphrase {
-        let prompt = if confirm {
-            "Enter passphrase: "
-        } else {
-            "Passphrase: "
-        };
-        let pp = prompt_passphrase_interactive(prompt, NO_INTERACTIVE_TERMINAL_MSG)?;
-        if confirm {
-            // Confirmation uses the same console preflight; surface a distinct
-            // message if the second read fails closed.
-            let pp2 = prompt_passphrase_interactive(
-                "Confirm passphrase: ",
-                "failed to read passphrase confirmation",
-            )?;
-            if pp.expose_secret() != pp2.expose_secret() {
-                return Err(CliError::Message("passphrases do not match".to_string()));
-            }
-        }
-        Ok(Some(pp))
+    let channel = if args.passphrase {
+        PassphraseChannel::Prompt
     } else if let Some(var_name) = &args.passphrase_env {
-        let pp = SecretString::from(std::env::var(var_name).map_err(|_| {
-            CliError::Message(format!(
-                "passphrase environment variable {var_name} is not set"
-            ))
-        })?);
-        if pp.expose_secret().is_empty() {
-            return Err(CliError::Message(format!(
-                "passphrase environment variable {var_name} is set but empty"
-            )));
-        }
-        Ok(Some(pp))
+        PassphraseChannel::Env(var_name)
     } else if let Some(path) = &args.passphrase_file {
-        seclusor_crypto::assert_secure_permissions(path)?;
-        assert_file_owned_by_current_user(path)?;
-        // Read file bytes and use only the first line.
-        let bytes = fs::read(path)?;
-        let first_newline = bytes
-            .iter()
-            .position(|&b| b == b'\n')
-            .unwrap_or(bytes.len());
-        let line_bytes = &bytes[..first_newline];
-        let line_str = std::str::from_utf8(line_bytes)
-            .map_err(|_| CliError::Message("passphrase file is not valid UTF-8".to_string()))?;
-        Ok(Some(normalize_passphrase_line_ending(
-            line_str.to_owned(),
-            "passphrase file is empty",
-        )?))
+        PassphraseChannel::File(path)
     } else if args.passphrase_stdin {
-        let mut value = String::new();
-        std::io::stdin().read_line(&mut value)?;
-        Ok(Some(normalize_passphrase_line_ending(
-            value,
-            "passphrase from stdin is empty",
-        )?))
+        PassphraseChannel::Stdin
     } else {
-        Ok(None)
-    }
+        return Ok(None);
+    };
+    read_passphrase_channel(
+        channel,
+        &GENERIC_PASSPHRASE_LABELS,
+        confirm,
+        NO_INTERACTIVE_TERMINAL_MSG,
+    )
+    .map(Some)
 }
 
 /// Assert that a file is owned by the current user (Unix only).

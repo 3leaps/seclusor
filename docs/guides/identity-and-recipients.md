@@ -95,9 +95,55 @@ is available.
   ephemeral environments where passphrase management adds friction
   without security benefit
 
-**Migrating to passphrase-protected**: generate a new protected identity,
-add the new recipient to your recipient set, and rekey existing bundles.
-The old plaintext identity can then be securely deleted.
+**Migrating to passphrase-protected**: protect the existing file in place
+with `keys age identity change-passphrase` (below). The identity and its
+recipient stay the same, so nothing needs rekeying. If the plaintext file
+may already have been copied (backups, shared disks, a repository), treat
+the identity as exposed instead: generate a new protected identity, add the
+new recipient to your recipient set, and rekey existing secrets.
+
+### Changing the passphrase
+
+`keys age identity change-passphrase` re-encrypts an identity file under a
+new passphrase, in place. It also protects a plaintext identity file (supply
+no current passphrase). The identity and its `age1...` recipient do not
+change, and no ciphertext is touched.
+
+```bash
+# Interactive: prompts for the current passphrase (if protected), then the new one twice
+seclusor keys age identity change-passphrase \
+  --identity-file ~/.config/seclusor/identity.txt
+
+# Non-interactive
+seclusor keys age identity change-passphrase \
+  --identity-public-key age1... \
+  --current-passphrase-file ~/.config/seclusor/current.pass \
+  --new-passphrase-env NEW_IDENTITY_PASSPHRASE --json
+```
+
+Each passphrase has its own channel set: `--current-passphrase-{prompt,env,file,stdin}`
+and `--new-passphrase-{prompt,env,file,stdin}`. At most one of them may read
+stdin. Line endings are normalized as for `--passphrase-*` (the environment
+channel is taken verbatim). An empty new passphrase, or one equal to the
+current passphrase, is refused.
+
+Before anything is written, seclusor checks the file (pathguard, `0600`,
+owner, size), decrypts it, checks that every `# public key:` comment names an
+identity the file actually holds, re-encrypts it, and decrypts the result
+with the new passphrase to confirm the same recipients come back.
+`--dry-run` runs all of those checks and writes nothing. The commit is an
+atomic replace that refuses to proceed if the file changed since it was read;
+no plaintext temporary file and no backup are created.
+
+stdout carries the recipients only (one per line, or a JSON report with
+`--json`, see `schemas/seclusor/v1.1.0/identity-change-passphrase.schema.json`).
+Warnings and status go to stderr.
+
+> **This is not a remedy for a compromised identity.** It changes protection
+> on this file only. Existing copies of the file remain usable with their old
+> passphrase, and no recipient is revoked. If an identity may be compromised,
+> generate a new identity and rekey affected secrets
+> (see [Key management](key-management.md)).
 
 ### Selecting an identity
 
@@ -306,6 +352,10 @@ partial-success state.
 | Linux    | `0600` enforced                     | `chmod 600 identity.txt`                                    |
 | macOS    | `0600` enforced + extended ACL scan | Clears inherited ACLs on create; warns on load (`chmod -N`) |
 | Windows  | Not enforced                        | Use NTFS ACLs or user-only directory                        |
+
+`change-passphrase` follows the same table. On Windows, as for
+`identity generate`, seclusor does not check or set ACLs on the identity
+file; the in-place replace keeps the existing file's ACL and attributes.
 
 ## Troubleshooting protected identities
 
