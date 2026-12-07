@@ -8,7 +8,7 @@
 #   make fmt        - Format code (cargo fmt + goneat format)
 #   make build      - Build all crates
 
-.PHONY: all help bootstrap bootstrap-prereqs bootstrap-release-tools bootstrap-format-tools bootstrap-rust-tools bootstrap-force tools check check-all test fmt fmt-check lint license-check build build-release clean
+.PHONY: all help bootstrap bootstrap-prereqs bootstrap-release-tools bootstrap-format-tools bootstrap-rust-tools bootstrap-force tools check check-all test fmt fmt-check shfmt-run shfmt-version-guard lint license-check build build-release clean
 .PHONY: ffi-header build-ffi go-bindings-sync go-bindings-ci go-bindings-fetch go-build go-test go-test-committed ts-build ts-test embed-verify
 .PHONY: precommit prepush pr-final repo-status deny deny-all audit ci-security check-locked-builds check-child-env check-workflow-pins workflow-pins-sync negative-control-locks parity-check parity-manifest-regen negative-control-parity miri msrv
 .PHONY: check-windows check-windows-msvc check-windows-gnu
@@ -34,6 +34,8 @@ GONEAT_VERSION ?= v0.6.0
 PRETTIER_VERSION ?= 3.8.3
 BIOME_VERSION ?= 2.4.15
 YAMLFMT_VERSION ?= v0.21.0
+# Match the shfmt in the CI runner image; releases format some constructs differently.
+SHFMT_VERSION ?= v3.13.1
 TOOL_PATH := $(BIN_DIR):$(BIN_DIR)/node/bin:$(PATH)
 
 SFETCH = $(shell [ -x "$(BIN_DIR)/sfetch" ] && echo "$(BIN_DIR)/sfetch" || command -v sfetch 2>/dev/null)
@@ -231,6 +233,12 @@ bootstrap-format-tools:
 	else \
 		echo "[ok] yamlfmt installed"; \
 	fi
+	@if [ "$(FORCE)" = "1" ] || [ "$$("$(BIN_DIR)/shfmt" --version 2>/dev/null)" != "$(SHFMT_VERSION)" ]; then \
+		echo "[..] Installing shfmt $(SHFMT_VERSION) repo-local..."; \
+		GOBIN="$(BIN_DIR)" go install mvdan.cc/sh/v3/cmd/shfmt@$(SHFMT_VERSION); \
+	else \
+		echo "[ok] shfmt installed"; \
+	fi
 	@if [ "$(FORCE)" = "1" ] || [ ! -x "$(BIN_DIR)/node/bin/prettier" ]; then \
 		echo "[..] Installing prettier $(PRETTIER_VERSION) repo-local..."; \
 		mkdir -p "$(BIN_DIR)/node"; \
@@ -249,7 +257,9 @@ bootstrap-format-tools:
 	if ! command -v yamlfmt >/dev/null 2>&1; then echo "[!!] yamlfmt installation failed"; exit 1; fi; \
 	if ! command -v prettier >/dev/null 2>&1; then echo "[!!] prettier installation failed"; exit 1; fi; \
 	if ! command -v biome >/dev/null 2>&1; then echo "[!!] biome installation failed"; exit 1; fi; \
+	if [ "$$(shfmt --version 2>/dev/null)" != "$(SHFMT_VERSION)" ]; then echo "[!!] shfmt $(SHFMT_VERSION) installation failed"; exit 1; fi; \
 	echo "[ok] yamlfmt: $$(yamlfmt -version 2>&1 | head -n1)"; \
+	echo "[ok] shfmt: $$(shfmt --version)"; \
 	echo "[ok] prettier: $$(prettier --version)"; \
 	echo "[ok] biome: $$(biome --version 2>&1 | head -n1)"
 	@echo ""
@@ -405,6 +415,8 @@ fmt: ## Format code (cargo fmt + goneat format)
 		echo "[!!] goneat not found — run 'make bootstrap'"; \
 		exit 1; \
 	fi
+	@echo "Formatting shell scripts (shfmt $(SHFMT_VERSION))..."
+	@$(MAKE) --no-print-directory shfmt-run SHFMT_MODE=-w
 	@echo "[ok] Formatting complete"
 
 fmt-check: ## Check formatting without modifying
@@ -418,7 +430,28 @@ fmt-check: ## Check formatting without modifying
 		echo "[!!] goneat not found — run 'make bootstrap'"; \
 		exit 1; \
 	fi
+	@echo "Checking shell script formatting (shfmt $(SHFMT_VERSION))..."
+	@$(MAKE) --no-print-directory shfmt-run SHFMT_MODE=-d
 	@echo "[ok] Formatting check passed"
+
+# Shell scripts are found with find (not git ls-files) so the target works in
+# CI containers where git refuses the checkout as dubious ownership. Hidden
+# directories (worktrees, scratch), build output, and vendored deps are pruned.
+# An empty list is an error so a broken lookup cannot pass vacuously.
+SHFMT_MODE ?= -d
+shfmt-run: shfmt-version-guard
+	@list="$$(mktemp)"; trap 'rm -f "$$list"' EXIT; \
+	find . \( -path './.*' -o -path ./target -o -path ./bin -o -path ./dist -o -name node_modules \) -prune \
+		-o -type f -name '*.sh' -print0 > "$$list" || exit 1; \
+	if [ ! -s "$$list" ]; then echo "[!!] no shell scripts found for shfmt"; exit 1; fi; \
+	PATH="$(TOOL_PATH)" xargs -0 shfmt $(SHFMT_MODE) < "$$list"
+
+shfmt-version-guard:
+	@found="$$(PATH="$(TOOL_PATH)" shfmt --version 2>/dev/null || echo none)"; \
+	if [ "$$found" != "$(SHFMT_VERSION)" ]; then \
+		echo "[!!] shfmt $(SHFMT_VERSION) required (found: $$found) — run 'make bootstrap-format-tools'"; \
+		exit 1; \
+	fi
 
 lint: ## Run linting (cargo clippy + goneat lint)
 	@echo "Linting Rust..."

@@ -26,7 +26,8 @@ lint:
   shell:
     shfmt:
       enabled: true
-      fix: true
+      # Check only; `make fmt` rewrites with the pinned SHFMT_VERSION.
+      fix: false
     shellcheck:
       enabled: false
       path: ""
