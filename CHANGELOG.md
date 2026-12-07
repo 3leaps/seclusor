@@ -48,6 +48,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `pin-project-lite` from yanked `0.2.17` to `0.2.19`, in the root and
   TypeScript native lockfiles. `RUSTSEC-2026-0620` is accepted for the
   `curve25519-dalek 4.1.3` instance used by `age` for X25519 under `SDR-0005`.
+- Update `serde_json` from `1.0.151` to `1.0.157` for `RUSTSEC-2026-0649`
+  (`RawValue` deserialization from a map skips JSON validation) and
+  `RUSTSEC-2026-0650` (stack overflow parsing `Value` from untrusted input), in
+  the root and TypeScript native lockfiles.
 
 ## [0.2.3] - 2026-11-14
 
