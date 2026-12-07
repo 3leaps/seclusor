@@ -311,11 +311,13 @@ fn commit_failure_note(err: &CliError, path: &Path) -> String {
              verify which passphrase opens it before retrying",
             path.display()
         ),
-        // The target no longer matches what was read: someone else changed,
-        // replaced, linked or removed it. This command wrote nothing there.
+        // The commit could not confirm the target still matches what was read:
+        // it may have been changed, replaced, linked or removed, or another
+        // writer may hold its lock (the file itself is then unchanged). This
+        // command wrote nothing there either way.
         CliError::ConcurrentModification { .. } => format!(
-            "error: passphrase change was not committed; {} changed after it was read \
-             and was not overwritten",
+            "error: passphrase change was not committed; {} may have changed or been \
+             locked by another writer after it was read, and was not overwritten",
             path.display()
         ),
         _ => format!(
@@ -838,8 +840,52 @@ mod tests {
             "{err}"
         );
         let note = commit_failure_note(&err, &path);
-        assert!(note.contains("changed after it was read"), "{note}");
+        assert!(note.contains("may have changed"), "{note}");
+        assert!(note.contains("was not overwritten"), "{note}");
         assert!(!note.contains("unchanged"), "{note}");
         assert_eq!(fs::read_to_string(&path).unwrap(), swapped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn change_passphrase_lock_contention_note_does_not_claim_a_change() {
+        // Another writer holding the exclusive lock also surfaces as
+        // ConcurrentModification while the file is byte-identical; the note
+        // must not assert that the file changed.
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, _) = plaintext_fixture(dir.path());
+        let original = fs::read(&path).expect("read original");
+        let snapshot = read_private_file_snapshot_for_in_place_rewrite(
+            &path,
+            MAX_PROTECTED_IDENTITY_FILE_BYTES as u64,
+        )
+        .expect("snapshot");
+        let prepared = prepare_identity_passphrase_change(
+            &snapshot.bytes,
+            &path,
+            None,
+            &secrecy::SecretString::from("new-pass-uniform"),
+        )
+        .expect("prepare");
+
+        let lock_file = fs::File::open(&path).expect("open for lock");
+        // SAFETY: `lock_file` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "test must acquire exclusive flock");
+
+        let err = commit_passphrase_change(&path, prepared.staged().as_bytes(), snapshot)
+            .expect_err("a held lock must refuse the commit");
+        assert!(
+            matches!(err, CliError::ConcurrentModification { .. }),
+            "{err}"
+        );
+        let note = commit_failure_note(&err, &path);
+        assert!(note.contains("locked by another writer"), "{note}");
+        assert!(note.contains("was not overwritten"), "{note}");
+        assert!(!note.contains(" changed after"), "{note}");
+        assert_eq!(fs::read(&path).expect("read after"), original);
+        drop(lock_file);
     }
 }
