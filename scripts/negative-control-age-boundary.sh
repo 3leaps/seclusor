@@ -136,6 +136,15 @@ rc=$?
 set -e
 check_rc "cargo metadata output is not JSON" 2 "$rc"
 
+fake_cargo="$tmp/fake-cargo"
+printf '#!/bin/sh\nprintf %%s %s\n' "'{\"packages\":[{}],\"resolve\":{\"nodes\":[{}]}}'" >"$fake_cargo"
+chmod +x "$fake_cargo"
+set +e
+CARGO="$fake_cargo" python3 "$GUARD" >/dev/null 2>&1
+rc=$?
+set -e
+check_rc "cargo metadata has an unexpected shape" 2 "$rc"
+
 ws="$(fresh_copy)"
 rm -rf "$ws/crates/seclusor-crypto/src"
 mkdir -p "$ws/crates/seclusor-crypto/src"
@@ -185,6 +194,13 @@ scan_case "lifetimes and char literals" 0 "pub fn f<'a>(x: &'a str) -> char { le
 
 scan_case "unterminated string" 2 'pub const S: &str = "age::x25519;'
 scan_case "unterminated block comment" 2 '/* pub use age;'
+printf 'pub use \377age;\n' >"$tmp/not-utf8.rs"
+set +e
+python3 "$GUARD" --scan-source "$tmp/not-utf8.rs" >/dev/null 2>&1
+rc=$?
+set -e
+check_rc "source file is not UTF-8" 2 "$rc"
+
 set +e
 python3 "$GUARD" --scan-source "$tmp/missing.rs" >/dev/null 2>&1
 rc=$?

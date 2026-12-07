@@ -308,7 +308,7 @@ def names_age(header: list[str]) -> bool:
 def scan_public_surface(path: Path) -> list[str]:
     try:
         src = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ScanError(f"could not read {path}: {exc}") from exc
     toks = tokenize(src)
     hits = []
@@ -350,6 +350,12 @@ def main(argv: list[str]) -> int:
             violations += check_public_surface(root)
     except ScanError as exc:
         print(f"[!!] age boundary check could not run: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # unexpected input shape: never a pass, never a violation
+        print(
+            f"[!!] age boundary check could not run: unexpected {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
         return 2
     if violations:
         print("[!!] age crate boundary violated:", file=sys.stderr)
