@@ -565,16 +565,11 @@ check-child-env: ## Static guard: child env mutations only at ChildEnv chokepoin
 	@echo "Proving the child-env guard rejects bypasses..."
 	./scripts/negative-control-child-env-guard.sh
 
-check-age-boundary: ## Only seclusor-crypto may depend on or name the age crate
+check-age-boundary: ## Static guard: only seclusor-crypto depends on age; its public API does not expose age
 	@echo "Checking age crate boundary..."
-	@bad="$$(grep -lE '^(age[[:space:]]*=|\[([a-z-]+\.)?(dev-|build-)?dependencies\.age\])' \
-		crates/*/Cargo.toml bindings/typescript/native/Cargo.toml \
-		| grep -v '^crates/seclusor-crypto/Cargo.toml$$' || true)"; \
-	if [ -n "$$bad" ]; then echo "[!!] age dependency outside seclusor-crypto: $$bad"; exit 1; fi; \
-	bad="$$(grep -rnE '(\bage::|\buse age\b|extern crate age\b)' crates bindings/typescript/native/src \
-		--include='*.rs' | grep -v '^crates/seclusor-crypto/' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"; \
-	if [ -n "$$bad" ]; then echo "[!!] age referenced outside seclusor-crypto:"; echo "$$bad"; exit 1; fi; \
-	echo "[ok] age is used only inside seclusor-crypto"
+	python3 scripts/check-age-boundary.py
+	@echo "Proving the age boundary guard rejects bypasses..."
+	./scripts/negative-control-age-boundary.sh
 
 check-workflow-pins: ## Verify workflow SHA-256 pins and read-only policy
 	@echo "Checking workflow pins and read-only policy..."
