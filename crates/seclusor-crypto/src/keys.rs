@@ -279,6 +279,24 @@ mod tests {
     }
 
     #[test]
+    fn keys_must_use_canonical_bech32_case() {
+        // Recipients are lowercase and identities uppercase, as the age
+        // reference implementation requires; the other case is refused.
+        let identity = Identity::generate(RecipientKind::Classic);
+        let recipient = identity.to_public();
+        assert!(matches!(
+            recipient.as_str().to_ascii_uppercase().parse::<Recipient>(),
+            Err(CryptoError::InvalidRecipient { .. })
+        ));
+        let secret = identity.to_secret_string();
+        let lower = zeroize::Zeroizing::new(secret.expose_secret().to_ascii_lowercase());
+        assert!(matches!(
+            lower.parse::<Identity>(),
+            Err(CryptoError::InvalidIdentity { .. })
+        ));
+    }
+
+    #[test]
     fn debug_never_prints_secret_or_full_key() {
         let identity = Identity::generate(RecipientKind::Classic);
         let secret = identity.to_secret_string();
