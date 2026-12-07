@@ -750,6 +750,9 @@ mod tests {
                 identity.to_public().to_string()
             );
         }
+        // The post-commit check above is Unix-only (no directory sync fault on Windows).
+        #[cfg(not(unix))]
+        let _ = &identity;
     }
 
     #[cfg(unix)]
