@@ -532,25 +532,23 @@ audit: ## Run cargo-audit security scan
 	fi
 	@echo "[ok] cargo-audit passed"
 
-# Advisory backstop for the accepted build-time proc-macro exceptions (RUSTSEC-2026-0173
-# per SDR-0003 and RUSTSEC-2026-0374 per SDR-0004) and the age X25519-path residual
-# (RUSTSEC-2026-0620 per SDR-0005). Deliberately kept OUT of `make ci`
+# Advisory backstop for the accepted build-time proc-macro exception (RUSTSEC-2026-0374
+# per SDR-0004). Deliberately kept OUT of `make ci`
 # (which stays offline-safe) because advisory checks fetch the RustSec DB over the
 # network. CI enforces this as a dedicated step so a new, unacknowledged advisory cannot
 # hide behind the ID-pinned ignores. cargo-audit does not read deny.toml, so the --ignore
-# IDs below MUST match deny.toml; drop each per its SDR-0003/SDR-0004/SDR-0005 removal
-# condition (revisit at v0.3.0). Both committed locks are scanned. parity-check is a
-# prerequisite because RUSTSEC-2026-0620 is ignored by ID: the full-identity manifest pin
-# keeps the curve25519-dalek 5.x instance on a patched release (SDR-0005 §3).
+# IDs below MUST match deny.toml; drop each per its SDR removal condition. Both
+# committed locks are scanned. parity-check is a prerequisite so the full-identity
+# manifest pins the crypto graph the audit scans.
 ci-security: parity-check ## Run advisory + audit gates (network required; enforced in CI)
 	@echo "Running advisory + audit gates..."
 	@command -v cargo-deny >/dev/null 2>&1 || { echo "[!!] cargo-deny not found (run 'make bootstrap')"; exit 1; }
 	@command -v cargo-audit >/dev/null 2>&1 || { echo "[!!] cargo-audit not found (run 'make bootstrap')"; exit 1; }
 	cargo-deny check advisories
-	cargo-audit audit --deny warnings --ignore RUSTSEC-2026-0173 --ignore RUSTSEC-2026-0374 --ignore RUSTSEC-2026-0620
+	cargo-audit audit --deny warnings --ignore RUSTSEC-2026-0374
 	# The TS-native addon has its own tracked lockfile (independent crypto graph);
 	# scan it too so a new advisory there cannot ship unremarked.
-	cargo-audit audit --file bindings/typescript/native/Cargo.lock --deny warnings --ignore RUSTSEC-2026-0173 --ignore RUSTSEC-2026-0374 --ignore RUSTSEC-2026-0620
+	cargo-audit audit --file bindings/typescript/native/Cargo.lock --deny warnings --ignore RUSTSEC-2026-0374
 	@echo "[ok] advisory + audit gates passed"
 
 check-locked-builds: ## Static guard: every artifact-producing cargo/zigbuild invocation enforces --locked (covers the workflow paths)

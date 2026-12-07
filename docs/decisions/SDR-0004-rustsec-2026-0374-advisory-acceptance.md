@@ -73,6 +73,10 @@ the conditions below.
 - Owner: seclusor maintainers (`secrev` gate).
 - **Revisit at the `v0.3.0` (`age 0.12`) migration boundary or by 2027-02-13,
   whichever comes first** (aligned with the `SDR-0003` revisit schedule).
+- **2026-12-07 revisit (`age 0.13.0`):** `basic-toml 0.1.10` is still resolved
+  (`age 0.13.0 -> i18n-embed-fl 0.10.1 -> i18n-config 0.4.8 -> basic-toml`), with
+  no upstream removal path in `age 0.13`. The acceptance stands; revisit at the
+  next `age` upgrade or by 2027-02-13, whichever comes first.
 
 ### 5) Removal condition
 
