@@ -161,9 +161,9 @@ surfaces = ["root", "ts-native"]
 
 [[crypto_components]]
 name = "crypto-bigint"
-version = "0.7.12"
+version = "0.7.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
 surfaces = ["root", "ts-native"]
 
 [[crypto_components]]
@@ -175,9 +175,9 @@ surfaces = ["root", "ts-native"]
 
 [[crypto_components]]
 name = "ctutils"
-version = "0.4.9"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
 surfaces = ["root", "ts-native"]
 
 [[crypto_components]]
@@ -248,14 +248,7 @@ name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
-surfaces = ["root"]
-
-[[crypto_components]]
-name = "getrandom"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
-surfaces = ["ts-native"]
+surfaces = ["root", "ts-native"]
 
 [[crypto_components]]
 name = "group"
@@ -689,14 +682,7 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-surfaces = ["root"]
-
-[[non_crypto_shared]]
-name = "r-efi"
-version = "7.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-surfaces = ["ts-native"]
+surfaces = ["root", "ts-native"]
 
 [[non_crypto_shared]]
 name = "rustc_version"
