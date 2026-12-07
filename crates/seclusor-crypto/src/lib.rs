@@ -933,8 +933,10 @@ mod tests {
 
     #[test]
     fn passphrase_encryption_uses_the_fixed_work_factor() {
+        // Literal, not the const: the write factor is part of the interop
+        // contract with the age reference implementation.
         let binary = encrypt_with_passphrase(b"payload", "fixed factor").expect("encrypt");
-        assert_eq!(scrypt_stanza_work_factor(&binary), SCRYPT_WORK_FACTOR);
+        assert_eq!(scrypt_stanza_work_factor(&binary), 18);
 
         let mut armored = Vec::new();
         encrypt_with_passphrase_armored_into(
@@ -943,10 +945,7 @@ mod tests {
             &SecretString::from("fixed factor".to_owned()),
         )
         .expect("encrypt armored");
-        assert_eq!(
-            scrypt_stanza_work_factor(&dearmor(&armored)),
-            SCRYPT_WORK_FACTOR
-        );
+        assert_eq!(scrypt_stanza_work_factor(&dearmor(&armored)), 18);
     }
 
     #[test]
@@ -995,12 +994,14 @@ mod tests {
     fn work_factor_above_the_fixed_maximum_is_refused() {
         let passphrase = "fixed maximum";
         let ciphertext = encrypt_with_passphrase(b"payload", passphrase).expect("encrypt");
-        let excessive = with_scrypt_work_factor(&ciphertext, SCRYPT_MAX_WORK_FACTOR + 1);
+        let excessive = with_scrypt_work_factor(&ciphertext, 23);
         let err = decrypt_with_passphrase(&excessive, passphrase).expect_err("refused");
         assert!(matches!(
             err,
-            CryptoError::ScryptWorkFactorTooHigh { required, max }
-                if required == SCRYPT_MAX_WORK_FACTOR + 1 && max == SCRYPT_MAX_WORK_FACTOR
+            CryptoError::ScryptWorkFactorTooHigh {
+                required: 23,
+                max: 22
+            }
         ));
 
         let secret = SecretString::from(passphrase.to_owned());
