@@ -8,7 +8,7 @@
 #   make fmt        - Format code (cargo fmt + goneat format)
 #   make build      - Build all crates
 
-.PHONY: all help bootstrap bootstrap-prereqs bootstrap-release-tools bootstrap-format-tools bootstrap-rust-tools bootstrap-force tools check check-all test fmt fmt-check shfmt-version-guard lint license-check build build-release clean
+.PHONY: all help bootstrap bootstrap-prereqs bootstrap-release-tools bootstrap-format-tools bootstrap-rust-tools bootstrap-force tools check check-all test fmt fmt-check shfmt-run shfmt-version-guard lint license-check build build-release clean
 .PHONY: ffi-header build-ffi go-bindings-sync go-bindings-ci go-bindings-fetch go-build go-test go-test-committed ts-build ts-test embed-verify
 .PHONY: precommit prepush pr-final repo-status deny deny-all audit ci-security check-locked-builds check-child-env check-workflow-pins workflow-pins-sync negative-control-locks parity-check parity-manifest-regen negative-control-parity miri msrv
 .PHONY: check-windows check-windows-msvc check-windows-gnu
@@ -415,9 +415,8 @@ fmt: ## Format code (cargo fmt + goneat format)
 		echo "[!!] goneat not found — run 'make bootstrap'"; \
 		exit 1; \
 	fi
-	@$(MAKE) --no-print-directory shfmt-version-guard
 	@echo "Formatting shell scripts (shfmt $(SHFMT_VERSION))..."
-	@git ls-files -z '*.sh' | PATH="$(TOOL_PATH)" xargs -0 shfmt -w
+	@$(MAKE) --no-print-directory shfmt-run SHFMT_MODE=-w
 	@echo "[ok] Formatting complete"
 
 fmt-check: ## Check formatting without modifying
@@ -431,10 +430,21 @@ fmt-check: ## Check formatting without modifying
 		echo "[!!] goneat not found — run 'make bootstrap'"; \
 		exit 1; \
 	fi
-	@$(MAKE) --no-print-directory shfmt-version-guard
 	@echo "Checking shell script formatting (shfmt $(SHFMT_VERSION))..."
-	@git ls-files -z '*.sh' | PATH="$(TOOL_PATH)" xargs -0 shfmt -d
+	@$(MAKE) --no-print-directory shfmt-run SHFMT_MODE=-d
 	@echo "[ok] Formatting check passed"
+
+# Shell scripts are found with find (not git ls-files) so the target works in
+# CI containers where git refuses the checkout as dubious ownership. Hidden
+# directories (worktrees, scratch), build output, and vendored deps are pruned.
+# An empty list is an error so a broken lookup cannot pass vacuously.
+SHFMT_MODE ?= -d
+shfmt-run: shfmt-version-guard
+	@list="$$(mktemp)"; trap 'rm -f "$$list"' EXIT; \
+	find . \( -path './.*' -o -path ./target -o -path ./bin -o -path ./dist -o -name node_modules \) -prune \
+		-o -type f -name '*.sh' -print0 > "$$list" || exit 1; \
+	if [ ! -s "$$list" ]; then echo "[!!] no shell scripts found for shfmt"; exit 1; fi; \
+	PATH="$(TOOL_PATH)" xargs -0 shfmt $(SHFMT_MODE) < "$$list"
 
 shfmt-version-guard:
 	@found="$$(PATH="$(TOOL_PATH)" shfmt --version 2>/dev/null || echo none)"; \
