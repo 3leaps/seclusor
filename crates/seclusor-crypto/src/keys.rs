@@ -55,6 +55,10 @@ impl FromStr for RecipientKind {
     }
 }
 
+// age 0.13 deprecates the classic X25519 types to steer new keys to hybrid.
+// seclusor keeps classic keys supported for existing files and recipients,
+// so the allowance is confined to the classic variant's own sites.
+#[allow(deprecated)]
 #[derive(Clone)]
 enum RecipientInner {
     Classic(age::x25519::Recipient),
@@ -89,6 +93,7 @@ impl Recipient {
         }
     }
 
+    #[allow(deprecated)]
     fn from_classic(recipient: age::x25519::Recipient) -> Self {
         let encoded = recipient.to_string();
         Recipient {
@@ -105,6 +110,7 @@ impl FromStr for Recipient {
     ///
     /// Recipient types seclusor does not support are refused with an error
     /// that names the type.
+    #[allow(deprecated)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Ok(recipient) = s.parse::<age::x25519::Recipient>() {
             return Ok(Recipient::from_classic(recipient));
@@ -188,6 +194,7 @@ pub struct Identity {
 
 impl Identity {
     /// Generate a new identity of the given kind.
+    #[allow(deprecated)]
     pub fn generate(kind: RecipientKind) -> Self {
         match kind {
             RecipientKind::Classic => Identity {
