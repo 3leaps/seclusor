@@ -55,12 +55,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `Identity::generate(RecipientKind::Hybrid)`, and identity files holding
   either kind. A file is encrypted to one kind only; a recipient set that mixes
   classic and hybrid keys is refused before encryption with
-  `CryptoError::MixedRecipientKinds`. `StanzaCensus`,
-  `recipient_stanza_census` and `inline_recipient_stanza_census` count header
-  stanzas by kind.
+  `CryptoError::MixedRecipientKinds` (`ensure_single_recipient_kind` applies
+  the same check on its own). `StanzaCensus`, `recipient_stanza_census` and
+  `inline_recipient_stanza_census` count header stanzas by kind.
 - `secrets blob encrypt` and `secrets blob decrypt` accept hybrid recipients
-  and identities, and `secrets blob rekey` can rekey a blob to hybrid
-  recipients.
+  and identities, and `secrets blob rekey` and `secrets blob rekey-batch` can
+  rekey blobs to hybrid recipients. Commands refuse a target recipient set that
+  mixes classic and hybrid keys when they resolve it.
 
 ### Changed
 
@@ -88,8 +89,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `CryptoError::InvalidRecipient`. Only
   `seclusor-crypto` depends on `age`; `seclusor-crypto` adds
   `encrypt_with_passphrase_armored_into` and
-  `decrypt_armored_with_passphrase_bounded`. CLI, file formats, FFI, Go and
-  TypeScript behaviour are unchanged.
+  `decrypt_armored_with_passphrase_bounded`. File formats and the FFI, Go and
+  TypeScript function signatures are unchanged.
 - Passphrase encryption (protected identity files and passphrase bundles) uses
   a fixed scrypt work factor of 18 instead of one timed on the local machine,
   and decryption accepts work factors up to 22 regardless of machine speed or
@@ -101,8 +102,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   above 22, which earlier releases could write or accept on fast machines;
   open those with the earlier release and re-protect them.
 - Recipient strings are limited to 4,096 characters, checked before parsing
-  (`MAX_RECIPIENT_LEN`). Secrets documents refuse hybrid recipients in their
-  `recipients` metadata.
+  (`MAX_RECIPIENT_LEN`). Secrets documents (bundle and inline values, through
+  the CLI, the library and the bindings) refuse hybrid recipients, both as
+  encryption targets and in `recipients` metadata
+  (`seclusor_core::validate::ensure_document_target_recipients`).
 - Passphrase-protected identity files may be up to 32 KiB (previously 8 KiB),
   and the public-key header scan reads up to the same limit. A file is
   recognised as protected when its first line that is neither blank nor a `#`
