@@ -194,7 +194,7 @@ seclusor/
 ├── schemas/
 │   └── seclusor/               # Versioned JSON Schemas (v1.0.0 and v1.1.0)
 └── docs/
-    └── decisions/             # ADRs, SDRs, DDRs
+    └── decisions/             # ADRs, SecDRs, DDRs
 ```
 
 ### Crate Dependency Graph
@@ -314,7 +314,7 @@ See [ADR-0011](docs/decisions/ADR-0011-ed25519-signing-in-seclusor-crypto.md), [
 - Data output goes to stdout, diagnostics to stderr (stdout purity)
 - Asset verification requires an expected public key or fingerprint by default
 
-See [SDR-0002](docs/decisions/SDR-0002-secret-input-channels-and-cli-arg-policy.md) for the secret input channel policy.
+See [SecDR-0002](docs/decisions/SecDR-0002-secret-input-channels-and-cli-arg-policy.md) for the secret input channel policy.
 
 ## Platform Support
 

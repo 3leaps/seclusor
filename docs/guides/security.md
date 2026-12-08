@@ -11,7 +11,7 @@ Seclusor is a security-sensitive library and tool for managing encrypted secrets
   secrets do not appear on screen; visible terminal entry requires
   `--echo-value`, while pipes remain unchanged
 - Stdout purity: data on stdout, diagnostics and prompts on stderr
-- Secret key material blocked from CLI arguments (see SDR-0002)
+- Secret key material blocked from CLI arguments (see SecDR-0002)
 - Ciphertext prefix validation (`sec:age:v1:`)
 - Identity file permission checks (`0600` and current-user ownership on Unix;
   on macOS, inherited extended ACLs are cleared on create and non-owner ACL

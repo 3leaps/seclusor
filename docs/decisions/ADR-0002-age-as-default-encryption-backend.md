@@ -42,7 +42,7 @@ Rust implementation:
   migration/import feature.
 - CLI secret input channel constraints (for passphrases and private identities)
   are defined in
-  [SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md).
+  [SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md).
 
 ## Notes
 

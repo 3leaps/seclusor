@@ -91,7 +91,7 @@ bindings/
   go/seclusor/        Go CGo wrapper + prebuilt platform libraries
   typescript/         TypeScript NAPI-RS native addon
 docs/
-  decisions/          ADRs, DDRs, SDRs
+  decisions/          ADRs, DDRs, SecDRs
   guides/             User and developer guides
   releases/           Per-version release notes
   appnotes/           Application notes and patterns

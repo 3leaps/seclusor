@@ -17,7 +17,7 @@ seclusor-specific scope, responsibilities, and validation requirements.
 | [Quality Assurance](qa.yaml)           | `qa`           | 1.0.1   | review     | Testing, cross-platform coverage, parity validation  |
 | [Release Engineering](releng.yaml)     | `releng`       | 2.0.0   | automation | Release coordination, versioning, platform matrix    |
 | [CI/CD Automation](cicd.yaml)          | `cicd`         | 1.0.0   | automation | Pipelines, runners, build matrix                     |
-| [Information Architect](infoarch.yaml) | `infoarch`     | 1.0.0   | agentic    | Documentation, schemas, ADRs/SDRs/DDRs               |
+| [Information Architect](infoarch.yaml) | `infoarch`     | 1.0.0   | agentic    | Documentation, schemas, ADRs/SecDRs/DDRs             |
 
 ## Key Context for seclusor
 

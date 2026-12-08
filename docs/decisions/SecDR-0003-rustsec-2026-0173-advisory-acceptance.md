@@ -1,4 +1,4 @@
-# SDR-0003: Acceptance of RUSTSEC-2026-0173 (proc-macro-error2 unmaintained)
+# SecDR-0003: Acceptance of RUSTSEC-2026-0173 (proc-macro-error2 unmaintained)
 
 Status: Closed (2026-12-07)  
 Date: 2026-07-20
@@ -29,15 +29,15 @@ stack:
 EPR-0001 §3 (published-artifact dependency integrity) requires that an accepted
 residual advisory be recorded as a **dated, revisit-conditioned security decision
 record** owned by the adopting repository, rather than only as a suppression
-comment. This SDR is that record; it is the source of truth, and the `deny.toml`
+comment. This SecDR is that record; it is the source of truth, and the `deny.toml`
 ignore plus the two `cargo audit` invocations are terse enforcement references to
 it so the rationale does not fork.
 
 ## Decision
 
 seclusor **accepts** RUSTSEC-2026-0173 as a residual, under the conditions below.
-Any additional accepted advisory requires its own separate SDR (for example,
-[SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md)).
+Any additional accepted advisory requires its own separate SecDR (for example,
+[SecDR-0004](SecDR-0004-rustsec-2026-0374-advisory-acceptance.md)).
 
 ### 1) Scope of acceptance
 
@@ -61,13 +61,13 @@ Any additional accepted advisory requires its own separate SDR (for example,
   it. `cargo audit` does not read `deny.toml`, so its `--ignore RUSTSEC-2026-0173`
   flag MUST match the `deny.toml` ID exactly (drop both together on removal).
 - **Both** locks are audited: `cargo audit --file <lock> --deny warnings` with
-  only explicit SDR-governed `--ignore` pins (`RUSTSEC-2026-0173` per this SDR,
+  only explicit SecDR-governed `--ignore` pins (`RUSTSEC-2026-0173` per this SecDR,
   plus any companion single-ID pin such as
-  [SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md)) for root and
+  [SecDR-0004](SecDR-0004-rustsec-2026-0374-advisory-acceptance.md)) for root and
   TS-native (see `make ci-security`).
 - Audits run **on-change** (ci.yml) **and on a daily schedule**
   (`security-audit.yml`), so a vulnerability newly disclosed against
-  `proc-macro-error2` — which would change this SDR's basis — is surfaced even
+  `proc-macro-error2` — which would change this SecDR's basis — is surfaced even
   while the pins are static.
 
 ### 4) Owner and revisit
@@ -102,22 +102,22 @@ an unignored finding.
 - Preserves fail-closed posture: advisories are never wildcard-suppressed —
   each accepted build-time advisory (`RUSTSEC-2026-0173` here;
   `RUSTSEC-2026-0374` in
-  [SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md)) is pinned
+  [SecDR-0004](SecDR-0004-rustsec-2026-0374-advisory-acceptance.md)) is pinned
   individually by ID on both locks, on-change and on schedule.
 
 ## Consequences
 
-- `deny.toml` and both `cargo audit` invocations cite this SDR as the source of
+- `deny.toml` and both `cargo audit` invocations cite this SecDR as the source of
   truth and carry only terse enforcement context.
 - The revisit date and removal condition are load-bearing: at `v0.3.0` /
-  `2027-02-13` the chain must be re-checked and this SDR updated or retired.
-- Any additional advisory ignore requires its own SDR — this one does not stretch
-  (see [SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md)).
+  `2027-02-13` the chain must be re-checked and this SecDR updated or retired.
+- Any additional advisory ignore requires its own SecDR — this one does not stretch
+  (see [SecDR-0004](SecDR-0004-rustsec-2026-0374-advisory-acceptance.md)).
 
 ## Related Decisions
 
 - [ADR-0002](ADR-0002-age-as-default-encryption-backend.md)
-- [SDR-0001](SDR-0001-server-unseal-and-key-management.md)
-- [SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md)
+- [SecDR-0001](SecDR-0001-server-unseal-and-key-management.md)
+- [SecDR-0004](SecDR-0004-rustsec-2026-0374-advisory-acceptance.md)
 - crucible **EPR-0001** — published-artifact dependency integrity (governing
   principle; see `3leaps/crucible docs/decisions/EPR-0001-published-artifact-dependency-integrity.md`)

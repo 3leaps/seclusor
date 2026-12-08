@@ -1,4 +1,4 @@
-# SDR-0005: Acceptance of RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 (age X25519 path)
+# SecDR-0005: Acceptance of RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 (age X25519 path)
 
 Status: Closed (2026-12-07)  
 Date: 2026-12-04
@@ -22,8 +22,8 @@ seclusor resolves two `curve25519-dalek` instances:
 
 No patched `4.x` release exists, and `age 0.11.x` / `x25519-dalek 2.0.x` cannot
 resolve to `curve25519-dalek 5.x`. Per Crucible **EPR-0001** §3 and
-[SDR-0003](SDR-0003-rustsec-2026-0173-advisory-acceptance.md) /
-[SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md), a residual
+[SecDR-0003](SecDR-0003-rustsec-2026-0173-advisory-acceptance.md) /
+[SecDR-0004](SecDR-0004-rustsec-2026-0374-advisory-acceptance.md), a residual
 advisory needs its own dated, revisit-conditioned decision record.
 
 ### Existing built artifacts
@@ -131,6 +131,6 @@ as unignored, if any of the following becomes true:
 ## Related Decisions
 
 - [ADR-0002](ADR-0002-age-as-default-encryption-backend.md)
-- [SDR-0003](SDR-0003-rustsec-2026-0173-advisory-acceptance.md)
-- [SDR-0004](SDR-0004-rustsec-2026-0374-advisory-acceptance.md)
+- [SecDR-0003](SecDR-0003-rustsec-2026-0173-advisory-acceptance.md)
+- [SecDR-0004](SecDR-0004-rustsec-2026-0374-advisory-acceptance.md)
 - Crucible **EPR-0001** — published-artifact dependency integrity
