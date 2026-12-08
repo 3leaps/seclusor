@@ -178,6 +178,7 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
     if recipients.is_empty() {
         return Err(CryptoError::MissingRecipients);
     }
+    ensure_single_kind(recipients)?;
     ensure_size_limit("plaintext", plaintext.len(), MAX_BUNDLE_PLAINTEXT_BYTES)?;
 
     let encryptor = age::Encryptor::with_recipients(recipients.iter().map(Recipient::as_age))
@@ -193,6 +194,17 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
     writer.finish().map_err(|_| CryptoError::EncryptionFailed)?;
 
     Ok(ciphertext)
+}
+
+/// Refuse a recipient set that mixes kinds. age refuses it too; seclusor
+/// checks first so the rule holds regardless of the age version.
+fn ensure_single_kind(recipients: &[Recipient]) -> Result<()> {
+    let mut kinds = recipients.iter().map(Recipient::kind);
+    let first = kinds.next();
+    if kinds.any(|kind| Some(kind) != first) {
+        return Err(CryptoError::MixedRecipientKinds);
+    }
+    Ok(())
 }
 
 /// Encrypt plaintext for recipients specified as string values.
@@ -874,6 +886,72 @@ mod tests {
 
         assert!(matches!(err, CryptoError::DecryptionFailed));
         assert!(!msg.contains("supersecret-plaintext"));
+    }
+
+    #[test]
+    fn hybrid_recipients_round_trip_binary_and_inline() {
+        let identities = [
+            Identity::generate(RecipientKind::Hybrid),
+            Identity::generate(RecipientKind::Hybrid),
+        ];
+        let recipients: Vec<Recipient> = identities.iter().map(Identity::to_public).collect();
+        let plaintext = b"hybrid payload";
+
+        let ciphertext = encrypt(plaintext, &recipients).expect("encrypt");
+        for identity in &identities {
+            let out = decrypt(&ciphertext, std::slice::from_ref(identity)).expect("decrypt");
+            assert_eq!(out, plaintext);
+        }
+
+        let inline = encrypt_inline_value(plaintext, &recipients).expect("inline encrypt");
+        let out = decrypt_inline_value(&inline, &identities[1..]).expect("inline decrypt");
+        assert_eq!(out, plaintext);
+
+        let classic = Identity::generate(RecipientKind::Classic);
+        assert!(matches!(
+            decrypt(&ciphertext, &[classic]),
+            Err(CryptoError::DecryptionFailed)
+        ));
+    }
+
+    #[test]
+    fn mixed_recipient_kinds_are_refused_before_encryption() {
+        let classic = Identity::generate(RecipientKind::Classic).to_public();
+        let hybrid = Identity::generate(RecipientKind::Hybrid).to_public();
+        for set in [
+            vec![classic.clone(), hybrid.clone()],
+            vec![hybrid.clone(), classic.clone()],
+            vec![hybrid.clone(), hybrid.clone(), classic.clone()],
+        ] {
+            assert!(matches!(
+                encrypt(b"payload", &set),
+                Err(CryptoError::MixedRecipientKinds)
+            ));
+            assert!(matches!(
+                encrypt_inline_value(b"payload", &set),
+                Err(CryptoError::MixedRecipientKinds)
+            ));
+        }
+    }
+
+    #[test]
+    fn identity_files_accept_classic_and_hybrid_lines_only() {
+        let classic = Identity::generate(RecipientKind::Classic);
+        let hybrid = Identity::generate(RecipientKind::Hybrid);
+        let contents = format!(
+            "# two identities\n{}\n\n{}\n",
+            classic.to_secret_string().expose_secret(),
+            hybrid.to_secret_string().expose_secret()
+        );
+        let parsed = parse_identity_file_contents(&contents).expect("parse");
+        let kinds: Vec<RecipientKind> = parsed.iter().map(Identity::kind).collect();
+        assert_eq!(kinds, [RecipientKind::Classic, RecipientKind::Hybrid]);
+
+        let plugin = format!("{contents}AGE-PLUGIN-YUBIKEY-1QQQQQQQQQQQQQQQQQQQQQQ\n");
+        assert!(matches!(
+            parse_identity_file_contents(&plugin),
+            Err(CryptoError::InvalidIdentityFileLine { line: 5 })
+        ));
     }
 
     #[test]

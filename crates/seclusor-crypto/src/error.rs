@@ -68,6 +68,11 @@ pub enum CryptoError {
         max: usize,
     },
 
+    /// A recipient set mixed classic and hybrid keys. A file is encrypted
+    /// to one kind only.
+    #[error("recipients mix classic and hybrid keys; a file is encrypted to one kind only")]
+    MixedRecipientKinds,
+
     /// Encryption failed.
     #[error("encryption failed")]
     EncryptionFailed,
