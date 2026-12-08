@@ -10,7 +10,7 @@
 
 .PHONY: all help bootstrap bootstrap-prereqs bootstrap-release-tools bootstrap-format-tools bootstrap-rust-tools bootstrap-force tools check check-all test fmt fmt-check shfmt-run shfmt-version-guard lint license-check build build-release clean
 .PHONY: ffi-header build-ffi go-bindings-sync go-bindings-ci go-bindings-fetch go-build go-test go-test-committed ts-build ts-test embed-verify
-.PHONY: precommit prepush pr-final repo-status deny deny-all audit ci-security check-locked-builds check-child-env check-age-boundary check-workflow-pins workflow-pins-sync negative-control-locks parity-check parity-manifest-regen negative-control-parity miri msrv
+.PHONY: precommit prepush pr-final repo-status deny deny-all audit ci-security check-locked-builds check-child-env check-age-boundary check-deprecation-allowance check-workflow-pins workflow-pins-sync negative-control-locks parity-check parity-manifest-regen negative-control-parity miri msrv
 .PHONY: check-windows check-windows-msvc check-windows-gnu
 .PHONY: install dogfood-cli
 .PHONY: version version-patch version-minor version-major version-set version-sync version-check
@@ -379,7 +379,7 @@ tools: ## Verify external tools are available
 # Quality Gates
 # -----------------------------------------------------------------------------
 
-check: fmt-check lint test deny license-check check-child-env check-age-boundary check-workflow-pins ## Run all quality checks
+check: fmt-check lint test deny license-check check-child-env check-age-boundary check-deprecation-allowance check-workflow-pins ## Run all quality checks
 	@echo "[ok] All quality checks passed"
 
 check-all: check ## Back-compat alias for older docs/tools
@@ -568,6 +568,12 @@ check-age-boundary: ## Static guard: only seclusor-crypto depends on the age cra
 	python3 scripts/check-age-boundary.py
 	@echo "Proving the age boundary guard rejects bypasses..."
 	./scripts/negative-control-age-boundary.sh
+
+check-deprecation-allowance: ## Static guard: the age X25519 deprecation is allowed only in seclusor-crypto classic.rs
+	@echo "Checking the deprecation allowance is confined..."
+	python3 scripts/check-deprecation-allowance.py
+	@echo "Proving the deprecation guard rejects bypasses..."
+	./scripts/negative-control-deprecation-allowance.sh
 
 check-workflow-pins: ## Verify workflow SHA-256 pins and read-only policy
 	@echo "Checking workflow pins and read-only policy..."
@@ -860,7 +866,7 @@ version-check: ## Validate version consistency across files
 
 # test-release-controls runs in the dedicated Release & Provenance Controls GHA job
 # (which carries gnupg, minisign, PyYAML, and decernor outside the goneat container).
-ci: fmt-check lint test deny license-check version-check check-child-env check-age-boundary check-workflow-pins negative-control-embedded-docs parity-check ## Run container-safe CI quality checks
+ci: fmt-check lint test deny license-check version-check check-child-env check-age-boundary check-deprecation-allowance check-workflow-pins negative-control-embedded-docs parity-check ## Run container-safe CI quality checks
 	@echo "[ok] CI checks passed"
 
 release-check: version-check ## Version consistency + package check

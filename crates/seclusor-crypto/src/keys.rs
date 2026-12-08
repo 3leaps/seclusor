@@ -9,8 +9,9 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 
+use crate::classic::{ClassicIdentity, ClassicRecipient};
 use crate::error::CryptoError;
 
 /// The kind of an age recipient or identity.
@@ -55,13 +56,9 @@ impl FromStr for RecipientKind {
     }
 }
 
-// age 0.13 deprecates the classic X25519 types to steer new keys to hybrid.
-// seclusor keeps classic keys supported for existing files and recipients,
-// so the allowance is confined to the classic variant's own sites.
-#[allow(deprecated)]
 #[derive(Clone)]
 enum RecipientInner {
-    Classic(age::x25519::Recipient),
+    Classic(ClassicRecipient),
 }
 
 /// A parsed age recipient (public key).
@@ -89,13 +86,12 @@ impl Recipient {
 
     pub(crate) fn as_age(&self) -> &dyn age::Recipient {
         match &self.inner {
-            RecipientInner::Classic(r) => r,
+            RecipientInner::Classic(r) => r.as_age(),
         }
     }
 
-    #[allow(deprecated)]
-    fn from_classic(recipient: age::x25519::Recipient) -> Self {
-        let encoded = recipient.to_string();
+    fn from_classic(recipient: ClassicRecipient) -> Self {
+        let encoded = recipient.encode();
         Recipient {
             inner: RecipientInner::Classic(recipient),
             encoded,
@@ -110,9 +106,8 @@ impl FromStr for Recipient {
     ///
     /// Recipient types seclusor does not support are refused with an error
     /// that names the type.
-    #[allow(deprecated)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Ok(recipient) = s.parse::<age::x25519::Recipient>() {
+        if let Some(recipient) = ClassicRecipient::parse(s) {
             return Ok(Recipient::from_classic(recipient));
         }
         Err(match unsupported_recipient_type(s) {
@@ -181,7 +176,7 @@ impl fmt::Debug for Recipient {
 
 #[derive(Clone)]
 enum IdentityInner {
-    Classic(age::x25519::Identity),
+    Classic(ClassicIdentity),
 }
 
 /// A parsed age identity (secret key).
@@ -194,11 +189,10 @@ pub struct Identity {
 
 impl Identity {
     /// Generate a new identity of the given kind.
-    #[allow(deprecated)]
     pub fn generate(kind: RecipientKind) -> Self {
         match kind {
             RecipientKind::Classic => Identity {
-                inner: IdentityInner::Classic(age::x25519::Identity::generate()),
+                inner: IdentityInner::Classic(ClassicIdentity::generate()),
             },
         }
     }
@@ -220,15 +214,13 @@ impl Identity {
     /// The secret encoding (`AGE-SECRET-KEY-…`), for writing identity files.
     pub fn to_secret_string(&self) -> SecretString {
         match &self.inner {
-            IdentityInner::Classic(identity) => {
-                SecretString::from(identity.to_string().expose_secret().to_owned())
-            }
+            IdentityInner::Classic(identity) => identity.to_secret_string(),
         }
     }
 
     pub(crate) fn as_age(&self) -> &dyn age::Identity {
         match &self.inner {
-            IdentityInner::Classic(identity) => identity,
+            IdentityInner::Classic(identity) => identity.as_age(),
         }
     }
 }
@@ -238,11 +230,11 @@ impl FromStr for Identity {
 
     /// Parse an identity. The input must already be trimmed.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<age::x25519::Identity>()
+        ClassicIdentity::parse(s)
             .map(|identity| Identity {
                 inner: IdentityInner::Classic(identity),
             })
-            .map_err(|_| CryptoError::InvalidIdentity { index: 0 })
+            .ok_or(CryptoError::InvalidIdentity { index: 0 })
     }
 }
 
@@ -255,6 +247,7 @@ impl fmt::Debug for Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secrecy::ExposeSecret;
 
     #[test]
     fn recipient_round_trips_and_compares_by_encoding() {

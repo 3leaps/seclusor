@@ -4,6 +4,7 @@
 //! lanyte-attest) will link this crate directly.
 
 pub mod acl;
+mod classic;
 mod error;
 mod keys;
 #[cfg(feature = "signing")]
