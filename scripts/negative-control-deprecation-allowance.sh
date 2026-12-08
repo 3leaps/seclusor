@@ -311,6 +311,34 @@ printf '\n[package]\nname = "root-probe"\nversion = "0.0.0"\nedition = "2021"\np
 relock "$ws"
 run_case "source path starting with # read by a root package" 1 "$ws" "#nested.inc"
 
+# A file name holding a Unicode line separator, read through #[path].
+ws="$(fresh_copy)"
+LS="$(printf '\342\200\250')"
+mkdir -p "$ws/docs"
+printf "$OFF" >"$ws/docs/probe${LS}README.md"
+printf '\n#[path = "../../../docs/probe%sREADME.md"]\nmod _probe;\n' "$LS" >>"$ws/$keyring"
+run_case "source file name with a Unicode line separator" 1 "$ws" "docs/probe"
+
+ws="$(fresh_copy)"
+printf 'fn _probe() {}\n' >"$ws/crates/seclusor-keyring/src/probe$(printf '\nx').rs"
+run_case "file name with a newline" 1 "$ws" "control character in a file name"
+
+# A committed file under the check's own (default, in-repository) target
+# directory, read through #[path], in a git work tree.
+name="tracked source under the check's target directory"
+if selected "$name"; then
+    ws="$(fresh_copy)"
+    mkdir -p "$ws/target/deprecation-check"
+    printf "$OFF" >"$ws/target/deprecation-check/probe.rs"
+    printf '\n#[path = "../../../target/deprecation-check/probe.rs"]\nmod _probe;\n' >>"$ws/$keyring"
+    (cd "$ws" && git init -q && git add -A && git add -f target/deprecation-check/probe.rs)
+    set +e
+    python3 "$GUARD" --root "$ws" --skip-typescript --target "$HOST" >/dev/null 2>"$tmp/stderr"
+    rc=$?
+    set -e
+    check_result "$name" 1 "$rc" "target/deprecation-check/probe.rs"
+fi
+
 # Host units: build scripts and proc-macro crates.
 ws="$(fresh_copy)"
 printf '#[deprecated]\nfn _old_probe() {}\n#[allow(deprecated)]\nfn main() { _old_probe() }\n' \

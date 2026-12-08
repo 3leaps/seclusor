@@ -26,14 +26,16 @@ Textual and structural rules cover configurations the check does not compile
 could change the compiler or its flags. They read the files a commit can carry
 (tracked and untracked, not ignored):
 - the identifier `x25519` may appear only in classic.rs, in any UTF-8 file under
-  crates/ or bindings/ and in every source file the compiler read (comments
-  included; the two Cargo.lock files excepted);
+  crates/ or bindings/ and in every source file the compiler read, except
+  build output in the target directory (comments included; the two Cargo.lock
+  files excepted);
 - no Cargo.toml may set `rustflags` or `cargo-features`, at any level;
 - no cargo configuration file may exist inside the repository;
 - a rust-toolchain file may set only `channel`, `components`, `targets` and
   `profile`;
 - every package manifest in the repository must be compiled by the check;
-- the repository holds no symbolic links.
+- the repository holds no symbolic links and no file name with a control
+  character.
 
 Exit 0 when confined, 1 on a violation, 2 when the check cannot run.
 """
@@ -60,6 +62,7 @@ CHECK_TARGETS = (
     "x86_64-unknown-linux-gnu",
 )
 SOURCE_ROOTS = ("crates", "bindings")
+CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f]")
 CLASSIC_TOKEN = re.compile(r"(?<![A-Za-z0-9_])x25519(?![A-Za-z0-9_])")
 MANIFEST_KEYS = ("rustflags", "cargo-features")
 TOOLCHAIN_NAMES = ("rust-toolchain", "rust-toolchain.toml")
@@ -342,7 +345,8 @@ def dep_info_files(artifact):
 def dep_info_sources(path, workspace_dir):
     """Source files listed in a rustc dep-info file."""
     sources = set()
-    for line in read_bytes(path).decode("utf-8", "surrogateescape").splitlines():
+    # Records end at "\n" only; other line separators can occur in file names.
+    for line in read_bytes(path).decode("utf-8", "surrogateescape").split("\n"):
         # Each input appears on its own `path:` line. rustc's comments start
         # with "# "; a space in a path is escaped, so no path line does.
         if not line.endswith(":") or line.startswith("# "):
@@ -465,7 +469,9 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
     permitted_hits = 0
     compiled = set()
     sources = set()
-    for line in proc.stdout.splitlines():
+    # JSON messages end at "\n"; file names inside them may hold other line
+    # separators.
+    for line in proc.stdout.split("\n"):
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
@@ -552,6 +558,10 @@ def main():
         # A link could give a checked name (a manifest, toolchain file or
         # .cargo directory) to content stored under another name.
         violations.extend(f"{link}: symbolic link in the repository" for link in links)
+        # dep-info cannot represent such names unambiguously.
+        for name in [os.path.relpath(f, root) for f in files] + links:
+            if CONTROL_CHAR.search(name):
+                violations.append(f"{name!r}: control character in a file name")
         # Token rule on the repository files now, so a violation found there
         # decides the result even when the compiler cannot run.
         violations.extend(token_violations(root, files, (), permitted))
@@ -580,8 +590,12 @@ def main():
                     )
         # Every source file the compiler read inside the repository, wherever
         # it lives; build output in the target directory is compiled code.
+        # A committable file under the target directory is a source like any other.
+        committable = set(files)
         read_in_repo = {
-            p for p in sources if within(p, root) and not within(p, target_dir)
+            p
+            for p in sources
+            if within(p, root) and (not within(p, target_dir) or p in committable)
         }
         violations.extend(token_violations(root, (), read_in_repo, permitted))
         skipped = [
