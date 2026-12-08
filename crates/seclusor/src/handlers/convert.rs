@@ -7,7 +7,7 @@ use seclusor_codec::{
 use crate::cli::ConvertArgs;
 use crate::error::{CliError, CliResult};
 use crate::io::{read_secrets_file, write_secrets_file};
-use crate::resolve::{resolve_identities, resolve_recipients};
+use crate::resolve::{resolve_document_recipients, resolve_identities};
 
 pub(crate) fn handle_convert(args: ConvertArgs) -> CliResult<()> {
     let from: StorageCodec = args.from.into();
@@ -18,7 +18,7 @@ pub(crate) fn handle_convert(args: ConvertArgs) -> CliResult<()> {
         ));
     }
 
-    let recipients = resolve_recipients(&args.recipients)?;
+    let recipients = resolve_document_recipients(&args.recipients)?;
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
 
     match (from, to) {

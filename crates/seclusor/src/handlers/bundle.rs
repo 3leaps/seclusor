@@ -3,7 +3,8 @@ use seclusor_codec::{decrypt_bundle_from_file, encrypt_bundle_to_file, project_p
 use crate::cli::{BundleDecryptArgs, BundleEncryptArgs, BundleSubcommand};
 use crate::error::CliResult;
 use crate::handlers::encrypted_write::{
-    apply_establishment, emit_write_recipient_policy_notices, resolve_write_recipients,
+    apply_establishment, emit_write_recipient_policy_notices, resolve_explicit_document_targets,
+    resolve_write_recipients,
 };
 use crate::io::{read_secrets_file, write_secrets_file};
 use crate::resolve::resolve_identities;
@@ -36,11 +37,12 @@ fn handle_bundle_encrypt_with_policy(
     args: BundleEncryptArgs,
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
+    let explicit = resolve_explicit_document_targets(&args.recipients)?;
     let mut secrets = read_secrets_file(&args.input)?;
     let coverage_ok = seclusor_codec::encrypted_value_keys(&secrets).is_empty();
     let resolved = resolve_write_recipients(
         secrets.recipients.as_deref(),
-        &args.recipients,
+        explicit,
         coverage_ok,
         allow_recipient_mismatch,
     )?;

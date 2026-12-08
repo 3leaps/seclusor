@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::cli::{InlineDecryptArgs, InlineEncryptArgs, InlineSubcommand};
 use crate::error::{CliError, CliResult};
 use crate::io::{read_secrets_file, secrets_from_bytes, write_secrets_file};
-use crate::resolve::{resolve_identities, resolve_recipients};
+use crate::resolve::{resolve_document_recipients, resolve_identities};
 
 pub(crate) fn handle_inline_command(command: InlineSubcommand) -> CliResult<()> {
     match command {
@@ -25,7 +25,7 @@ pub(crate) fn handle_inline_command(command: InlineSubcommand) -> CliResult<()> 
 pub(crate) fn handle_inline_encrypt(args: InlineEncryptArgs) -> CliResult<()> {
     // Resolve recipients before consuming stdin or reading input files so
     // invalid/missing recipient options fail fast without blocking on a pipe.
-    let recipients = resolve_recipients(&args.recipients)?;
+    let recipients = resolve_document_recipients(&args.recipients)?;
     let secrets = if args.input == Path::new("-") {
         read_secrets_stdin_bounded()?
     } else {

@@ -18,7 +18,7 @@ use crate::handlers::encrypted_write::{
     render_recipient_delta,
 };
 use crate::io::{probe_write_target, WriteTargetProbe};
-use crate::resolve::{resolve_identities_with_sources, resolve_recipients};
+use crate::resolve::{resolve_document_recipients, resolve_identities_with_sources};
 use seclusor_codec::{
     ensure_no_plaintext_credential_values, mutate_bundle, reencrypt_all_inline, DocumentSource,
 };
@@ -45,6 +45,8 @@ pub(crate) fn handle_rekey_with_policy(
                 .to_string(),
         ));
     }
+    // New targets are resolved once and checked before anything is read or unlocked.
+    let new_recipients = resolve_document_recipients(&args.recipients)?;
     let output_path = args.output.clone().unwrap_or_else(|| args.file.clone());
     let in_place = classify_rekey_output(&args.file, args.output.as_deref())?;
     let input_path = if in_place {
@@ -74,7 +76,6 @@ pub(crate) fn handle_rekey_with_policy(
         args.passphrase.passphrase_file.as_deref(),
         &args.recipients.recipient_files,
     )?;
-    let new_recipients = resolve_recipients(&args.recipients)?;
     let new_strings = recipient_strings(&new_recipients);
     let recipient_refresh = prepare_recipient_refresh(recipient_refresh_target, &new_strings)?;
 

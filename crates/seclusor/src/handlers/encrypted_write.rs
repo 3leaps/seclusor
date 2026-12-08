@@ -20,7 +20,7 @@ use crate::atomic_write::{atomic_write_ciphertext, AtomicWriteOptions};
 use crate::cli::RecipientArgs;
 use crate::error::{CliError, CliResult};
 use crate::io::refuse_encrypted_write;
-use crate::resolve::resolve_recipients;
+use crate::resolve::resolve_document_recipients;
 
 /// Canonical recipient set for an encrypting write.
 #[derive(Debug, Clone)]
@@ -33,6 +33,40 @@ pub(crate) struct ResolvedWriteRecipients {
     pub established: bool,
     /// Relationship between prior metadata and the write target.
     pub relation: RecipientSetRelation,
+}
+
+/// Explicit document targets, resolved once and checked against the document
+/// rule; `None` when no explicit recipient channel is given.
+///
+/// Encrypting-write handlers call this before unlocking any identity and pass
+/// the result to [`resolve_write_recipients`].
+pub(crate) fn resolve_explicit_document_targets(
+    args: &RecipientArgs,
+) -> CliResult<Option<Vec<Recipient>>> {
+    if recipient_channels_present(args) {
+        Ok(Some(resolve_document_recipients(args)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Check the `recipients` metadata of an inline document against the document
+/// rule from its raw JSON, before any identity is unlocked or value decrypted.
+///
+/// Unparseable input is left to the document loader, which reports it.
+pub(crate) fn ensure_inline_metadata_targets(prior_bytes: &[u8]) -> CliResult<()> {
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        #[serde(default)]
+        recipients: Option<Vec<String>>,
+    }
+    if let Ok(Metadata {
+        recipients: Some(recipients),
+    }) = serde_json::from_slice::<Metadata>(prior_bytes)
+    {
+        seclusor_core::validate::ensure_document_target_recipients(&recipients)?;
+    }
+    Ok(())
 }
 
 /// Whether any of the three explicit recipient channels is present on the CLI.
@@ -74,16 +108,10 @@ pub(crate) fn refuse_plaintext_recipient_intent(
 /// (bundle always; inline when no untouched encrypted fields remain).
 pub(crate) fn resolve_write_recipients(
     document_recipients: Option<&[String]>,
-    args: &RecipientArgs,
+    explicit: Option<Vec<Recipient>>,
     coverage_ok: bool,
     allow_mismatch: bool,
 ) -> CliResult<ResolvedWriteRecipients> {
-    let explicit = if recipient_channels_present(args) {
-        Some(resolve_recipients(args)?)
-    } else {
-        None
-    };
-
     match (document_recipients, explicit) {
         (None, None) => Err(CliError::Message(
             "no recipients resolved for encrypting write; provide --recipient, \
@@ -827,6 +855,10 @@ mod tests {
         ));
     }
 
+    fn explicit(args: &RecipientArgs) -> Option<Vec<Recipient>> {
+        resolve_explicit_document_targets(args).expect("explicit targets")
+    }
+
     #[test]
     fn resolve_equality_fails_on_mismatch() {
         let r = fixture_recipient();
@@ -838,7 +870,8 @@ mod tests {
             recipient_files: vec![],
             recipient_env_var: None,
         };
-        let err = resolve_write_recipients(Some(&meta), &args, true, false).expect_err("mismatch");
+        let err = resolve_write_recipients(Some(&meta), explicit(&args), true, false)
+            .expect_err("mismatch");
         let message = err.to_string();
         assert!(message.contains("does not match document metadata"));
         assert!(message.contains(&format!("  +{}", args.recipients[0])));
@@ -851,7 +884,8 @@ mod tests {
         let r = fixture_recipient();
         let meta = vec![r.to_string()];
         let args = RecipientArgs::default();
-        let resolved = resolve_write_recipients(Some(&meta), &args, false, false).expect("meta");
+        let resolved =
+            resolve_write_recipients(Some(&meta), explicit(&args), false, false).expect("meta");
         assert!(!resolved.established);
         assert_eq!(resolved.as_strings, meta);
     }
@@ -866,12 +900,12 @@ mod tests {
             recipient_env_var: None,
         };
 
-        let blocked =
-            resolve_write_recipients(Some(&meta), &args, false, true).expect_err("partial");
+        let blocked = resolve_write_recipients(Some(&meta), explicit(&args), false, true)
+            .expect_err("partial");
         assert!(blocked.to_string().contains("untouched inline ciphertext"));
 
-        let resolved =
-            resolve_write_recipients(Some(&meta), &args, true, true).expect("full rewrite");
+        let resolved = resolve_write_recipients(Some(&meta), explicit(&args), true, true)
+            .expect("full rewrite");
         assert!(resolved.established);
         assert_eq!(resolved.as_strings, vec![other.to_string()]);
         assert!(matches!(

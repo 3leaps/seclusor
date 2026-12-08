@@ -12,9 +12,7 @@ pub(crate) mod rekey;
 pub(crate) mod run;
 pub(crate) mod secrets;
 
-use crate::cli::{
-    AssetsSubcommand, BundleSubcommand, InlineSubcommand, RecipientArgs, SecretsSubcommand,
-};
+use crate::cli::{AssetsSubcommand, SecretsSubcommand};
 use crate::error::{CliError, CliResult};
 
 fn reject_recipient_mismatch_override(allow_recipient_mismatch: bool) -> CliResult<()> {
@@ -28,64 +26,10 @@ fn reject_recipient_mismatch_override(allow_recipient_mismatch: bool) -> CliResu
     Ok(())
 }
 
-/// Explicit target recipients of a command that encrypts a secrets document.
-///
-/// Exhaustive on purpose: a new subcommand must say whether it encrypts a
-/// document.
-fn document_target_args(command: &SecretsSubcommand) -> Option<&RecipientArgs> {
-    match command {
-        SecretsSubcommand::Init(args) => Some(&args.recipients),
-        SecretsSubcommand::Set(args) => Some(&args.recipients),
-        SecretsSubcommand::Unset(args) => Some(&args.recipients),
-        SecretsSubcommand::ImportEnv(args) => Some(&args.recipients),
-        SecretsSubcommand::Rekey(args) => Some(&args.recipients),
-        SecretsSubcommand::Convert(args) => Some(&args.recipients),
-        SecretsSubcommand::Bundle(args) => match &args.command {
-            BundleSubcommand::Encrypt(args) => Some(&args.recipients),
-            BundleSubcommand::Decrypt(_) => None,
-        },
-        SecretsSubcommand::Inline(args) => match &args.command {
-            InlineSubcommand::Encrypt(args) => Some(&args.recipients),
-            InlineSubcommand::Decrypt(_) => None,
-        },
-        SecretsSubcommand::Get(_)
-        | SecretsSubcommand::List(_)
-        | SecretsSubcommand::Validate(_)
-        | SecretsSubcommand::ExportEnv(_)
-        | SecretsSubcommand::Run(_)
-        | SecretsSubcommand::Blob(_) => None,
-    }
-}
-
-/// Refuse explicit document targets that documents do not support before the
-/// command unlocks an identity or decrypts anything.
-///
-/// Only a mixed-kind set or an unsupported key kind is decided here; any other
-/// resolution error is left to the command's own resolution, which reports it
-/// in context. The codec and keyring check the final target set again.
-fn preflight_document_targets(args: &RecipientArgs) -> CliResult<()> {
-    if !encrypted_write::recipient_channels_present(args) {
-        return Ok(());
-    }
-    match crate::resolve::resolve_recipients(args) {
-        Ok(recipients) => {
-            seclusor_core::validate::ensure_document_target_recipients(
-                recipients.iter().map(ToString::to_string),
-            )?;
-            Ok(())
-        }
-        Err(err @ CliError::Crypto(seclusor_crypto::CryptoError::MixedRecipientKinds)) => Err(err),
-        Err(_) => Ok(()),
-    }
-}
-
 pub(crate) fn handle_secrets_command(
     command: SecretsSubcommand,
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
-    if let Some(args) = document_target_args(&command) {
-        preflight_document_targets(args)?;
-    }
     match command {
         SecretsSubcommand::Init(args) => {
             reject_recipient_mismatch_override(allow_recipient_mismatch)?;
@@ -151,9 +95,10 @@ pub(crate) fn handle_assets_command(command: AssetsSubcommand) -> CliResult<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::*;
+    use crate::cli::{Cli, TopLevelCommand};
     use crate::test_support::*;
     use clap::Parser;
+    use std::path::Path;
 
     fn hybrid_recipient() -> String {
         seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid)
@@ -161,91 +106,212 @@ mod tests {
             .to_string()
     }
 
-    fn targets(recipients: Vec<String>) -> RecipientArgs {
-        RecipientArgs {
-            recipients,
-            recipient_files: vec![],
-            recipient_env_var: None,
-        }
+    fn secrets(args: &[&str]) -> CliResult<()> {
+        let cli = Cli::try_parse_from(["seclusor", "secrets"].iter().chain(args))
+            .expect("parse secrets command");
+        let TopLevelCommand::Secrets(command) = cli.command else {
+            unreachable!("secrets command")
+        };
+        handle_secrets_command(command.command, command.allow_recipient_mismatch)
+    }
+
+    fn path(p: &Path) -> &str {
+        p.to_str().expect("utf-8 temp path")
+    }
+
+    /// The refusal names the hybrid key although the identity file does not
+    /// exist, so it happened before any identity was read or unlocked.
+    fn assert_hybrid_refusal(result: CliResult<()>) {
+        let err = result.expect_err("hybrid document target");
+        assert!(err.to_string().contains("hybrid post-quantum key"), "{err}");
+    }
+
+    /// An inline document whose values are encrypted to the classic fixture key
+    /// and whose `recipients` metadata names a hybrid key.
+    fn inline_with_hybrid_metadata(dir: &Path) -> std::path::PathBuf {
+        let (inline, _) = write_inline_encrypted_file(dir);
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&inline).expect("read inline")).expect("json");
+        doc["recipients"] = serde_json::json!([hybrid_recipient()]);
+        std::fs::write(&inline, serde_json::to_vec(&doc).expect("json")).expect("write inline");
+        inline
     }
 
     #[test]
-    fn document_commands_refuse_hybrid_targets_before_reading_anything() {
+    fn rekey_refuses_hybrid_targets_before_reading_the_document() {
         let dir = tempfile::tempdir().expect("temp dir");
         let missing = dir.path().join("missing.json");
-        // Neither the document nor any identity exists, so a refusal that
-        // names the hybrid key happened before either was touched.
-        let err = handle_secrets_command(
-            SecretsSubcommand::Rekey(RekeyArgs {
-                file: missing.clone(),
-                output: None,
-                write_recipients: None,
-                recipients: targets(vec![hybrid_recipient()]),
-                identities: IdentityArgs {
-                    identity_files: vec![dir.path().join("missing-identity.txt")],
-                    ..IdentityArgs::default()
-                },
-                passphrase: PassphraseArgs::default(),
-            }),
-            false,
-        )
-        .expect_err("hybrid rekey target");
-        assert!(err.to_string().contains("hybrid post-quantum key"), "{err}");
+        let identity = dir.path().join("missing-identity.txt");
+        assert_hybrid_refusal(secrets(&[
+            "rekey",
+            "--file",
+            path(&missing),
+            "--recipient",
+            &hybrid_recipient(),
+            "--identity-file",
+            path(&identity),
+        ]));
         assert!(!missing.exists());
     }
 
     #[test]
-    fn preflight_decides_only_kind_errors() {
-        let classic = fixture_recipient_string();
-        preflight_document_targets(&targets(vec![])).expect("no explicit channels");
-        preflight_document_targets(&targets(vec![classic.clone()])).expect("classic");
-
-        let err =
-            preflight_document_targets(&targets(vec![hybrid_recipient()])).expect_err("hybrid");
-        assert!(err.to_string().contains("hybrid post-quantum key"), "{err}");
-
-        let err = preflight_document_targets(&targets(vec![classic, hybrid_recipient()]))
-            .expect_err("mixed");
-        assert!(matches!(
-            err,
-            CliError::Crypto(seclusor_crypto::CryptoError::MixedRecipientKinds)
-        ));
-
-        // Other resolution errors are left to the command.
+    fn convert_refuses_hybrid_targets_before_unlocking() {
         let dir = tempfile::tempdir().expect("temp dir");
-        preflight_document_targets(&RecipientArgs {
-            recipients: vec![],
-            recipient_files: vec![dir.path().join("missing.txt")],
-            recipient_env_var: None,
-        })
-        .expect("deferred");
+        let input = dir.path().join("corrupt.age");
+        std::fs::write(&input, b"not a bundle").expect("write input");
+        let output = dir.path().join("out.json");
+        let identity = dir.path().join("missing-identity.txt");
+        let var = "SECLUSOR_TEST_CONVERT_HYBRID_TARGET";
+        std::env::set_var(var, hybrid_recipient());
+        let result = secrets(&[
+            "convert",
+            "--input",
+            path(&input),
+            "--output",
+            path(&output),
+            "--from",
+            "bundle",
+            "--to",
+            "inline",
+            "--recipient-env-var",
+            var,
+            "--identity-file",
+            path(&identity),
+        ]);
+        std::env::remove_var(var);
+        assert_hybrid_refusal(result);
+        assert!(!output.exists());
     }
 
     #[test]
-    fn only_document_encrypting_commands_are_preflighted() {
-        let blob = SecretsSubcommand::Blob(BlobCommand {
-            command: BlobSubcommand::Encrypt(BlobEncryptArgs::parse_from([
-                "encrypt",
-                "--input",
-                "in.bin",
-                "--output",
-                "out.age",
+    fn inline_encrypt_refuses_hybrid_targets() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let input = dir.path().join("plain.json");
+        write_fixture_secrets(&input, &fixture_secrets());
+        let output = dir.path().join("out.json");
+        assert_hybrid_refusal(secrets(&[
+            "inline",
+            "encrypt",
+            "--input",
+            path(&input),
+            "--output",
+            path(&output),
+            "--recipient",
+            &hybrid_recipient(),
+        ]));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn inline_writes_refuse_hybrid_metadata_before_unlocking() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let inline = inline_with_hybrid_metadata(dir.path());
+        let before = std::fs::read(&inline).expect("read inline");
+        let identity = dir.path().join("missing-identity.txt");
+        assert_hybrid_refusal(secrets(&[
+            "set",
+            "--file",
+            path(&inline),
+            "--key",
+            "NEW_KEY",
+            "--value",
+            "v",
+            "--identity-file",
+            path(&identity),
+        ]));
+        let dotenv = dir.path().join("in.env");
+        std::fs::write(&dotenv, "NEW_KEY=v\n").expect("write dotenv");
+        assert_hybrid_refusal(secrets(&[
+            "import-env",
+            "--file",
+            path(&inline),
+            "--dotenv-file",
+            path(&dotenv),
+            "--identity-file",
+            path(&identity),
+        ]));
+        assert_eq!(std::fs::read(&inline).expect("read inline"), before);
+    }
+
+    #[test]
+    fn writes_refuse_explicit_hybrid_targets_before_unlocking() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (inline, _) = write_inline_encrypted_file(dir.path());
+        let identity = dir.path().join("missing-identity.txt");
+        let hybrid = hybrid_recipient();
+        assert_hybrid_refusal(secrets(&[
+            "set",
+            "--file",
+            path(&inline),
+            "--key",
+            "NEW_KEY",
+            "--value",
+            "v",
+            "--recipient",
+            &hybrid,
+            "--identity-file",
+            path(&identity),
+        ]));
+
+        let bundle = dir.path().join("doc.age");
+        let plain = dir.path().join("plain.json");
+        write_fixture_secrets(&plain, &fixture_secrets());
+        secrets(&[
+            "bundle",
+            "encrypt",
+            "--input",
+            path(&plain),
+            "--output",
+            path(&bundle),
+            "--recipient",
+            &fixture_recipient_string(),
+        ])
+        .expect("classic bundle");
+        let before = std::fs::read(&bundle).expect("read bundle");
+        for command in [
+            &["set", "--key", "NEW_KEY", "--value", "v"][..],
+            &["unset", "--key", "API_KEY"][..],
+            &["set", "--key", "API_KEY", "--description", "d"][..],
+        ] {
+            let mut args = command.to_vec();
+            args.extend([
+                "--file",
+                path(&bundle),
                 "--recipient",
-                "age1example",
-            ])),
-        });
-        assert!(document_target_args(&blob).is_none());
-        let inline = SecretsSubcommand::Inline(InlineCommand {
-            command: InlineSubcommand::Encrypt(InlineEncryptArgs::parse_from([
-                "encrypt",
-                "--input",
-                "in.json",
-                "--output",
-                "out.json",
+                &hybrid,
+                "--identity-file",
+                path(&identity),
+            ]);
+            assert_hybrid_refusal(secrets(&args));
+        }
+        let dotenv = dir.path().join("in.env");
+        std::fs::write(&dotenv, "NEW_KEY=v\n").expect("write dotenv");
+        for file in [&bundle, &inline] {
+            assert_hybrid_refusal(secrets(&[
+                "import-env",
+                "--file",
+                path(file),
+                "--dotenv-file",
+                path(&dotenv),
                 "--recipient",
-                "age1example",
-            ])),
-        });
-        assert!(document_target_args(&inline).is_some());
+                &hybrid,
+                "--identity-file",
+                path(&identity),
+            ]));
+        }
+        assert_eq!(std::fs::read(&bundle).expect("read bundle"), before);
+
+        let out = dir.path().join("hybrid.age");
+        assert_hybrid_refusal(secrets(&[
+            "bundle",
+            "encrypt",
+            "--input",
+            path(&plain),
+            "--output",
+            path(&out),
+            "--recipient",
+            &hybrid,
+        ]));
+        assert!(!out.exists());
     }
 }
