@@ -178,7 +178,7 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
     if recipients.is_empty() {
         return Err(CryptoError::MissingRecipients);
     }
-    ensure_single_kind(recipients)?;
+    ensure_single_recipient_kind(recipients)?;
     ensure_size_limit("plaintext", plaintext.len(), MAX_BUNDLE_PLAINTEXT_BYTES)?;
 
     let encryptor = age::Encryptor::with_recipients(recipients.iter().map(Recipient::as_age))
@@ -196,9 +196,13 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
     Ok(ciphertext)
 }
 
-/// Refuse a recipient set that mixes kinds. age refuses it too; seclusor
-/// checks first so the rule holds regardless of the age version.
-fn ensure_single_kind(recipients: &[Recipient]) -> Result<()> {
+/// Refuse a recipient set that mixes classic and hybrid keys
+/// ([`CryptoError::MixedRecipientKinds`]).
+///
+/// [`encrypt`] applies this before age (which refuses mixed sets too), so the
+/// rule holds regardless of the age version. Callers that resolve a target set
+/// early can apply it before doing any other work.
+pub fn ensure_single_recipient_kind(recipients: &[Recipient]) -> Result<()> {
     let mut kinds = recipients.iter().map(Recipient::kind);
     let first = kinds.next();
     if kinds.any(|kind| Some(kind) != first) {
@@ -1010,6 +1014,8 @@ mod tests {
         let ct = encrypt_with_passphrase(b"x", "census").expect("scrypt");
         let census = recipient_stanza_census(&ct).expect("census");
         assert_eq!((census.scrypt, census.total()), (1, 1));
+        // Legacy counter: scrypt stanzas are not X25519.
+        assert_eq!(count_recipient_stanzas(&ct).expect("count"), (0, 1));
     }
 
     #[test]
@@ -1033,6 +1039,8 @@ mod tests {
             }
         );
         assert_eq!(census.to_string(), "classic 1, hybrid 1, scrypt 1, other 1");
+        // Legacy counter: everything that is not X25519, grease excluded.
+        assert_eq!(count_recipient_stanzas(header).expect("count"), (1, 3));
     }
 
     #[test]
