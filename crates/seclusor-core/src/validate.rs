@@ -264,9 +264,20 @@ fn validate_recipients_field(recipients: &[String], errors: &mut Vec<SeclusorErr
                 "recipients[{index}] must not contain leading/trailing whitespace"
             )));
         }
-        if !is_valid_age_recipient_shape(recipient) {
+        if recipient.len() > MAX_RECIPIENT_LEN {
+            errors.push(SeclusorError::Validation(format!(
+                "recipients[{index}] exceeds maximum length of {MAX_RECIPIENT_LEN} \
+                 characters (actual: {})",
+                recipient.len()
+            )));
+        } else if !is_valid_age_recipient_shape(recipient) {
             errors.push(SeclusorError::Validation(format!(
                 "recipients[{index}] is not a valid age recipient public key"
+            )));
+        } else if is_hybrid_recipient_shape(recipient) {
+            errors.push(SeclusorError::Validation(format!(
+                "recipients[{index}] is a hybrid post-quantum key; recipients metadata \
+                 with hybrid keys requires schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
             )));
         }
         if !seen.insert(recipient.as_str()) {
@@ -285,6 +296,17 @@ fn validate_recipients_field(recipients: &[String], errors: &mut Vec<SeclusorErr
         }
         prev = Some(recipient.as_str());
     }
+}
+
+/// Schema version that document recipients metadata with hybrid keys requires.
+///
+/// No supported schema version allows them yet, so documents with hybrid
+/// recipients are refused on read and write.
+const HYBRID_RECIPIENTS_SCHEMA_VERSION: &str = "v1.2.0";
+
+/// Whether a recipient string has the hybrid post-quantum prefix (`age1pq1`).
+pub fn is_hybrid_recipient_shape(recipient: &str) -> bool {
+    recipient.starts_with("age1pq1")
 }
 
 /// Structural shape check for an age X25519 recipient string.
@@ -328,9 +350,22 @@ pub fn normalize_recipients(recipients: Vec<String>) -> crate::error::Result<Vec
                 "recipients[{index}] must not be empty"
             )));
         }
+        if trimmed.len() > MAX_RECIPIENT_LEN {
+            return Err(SeclusorError::Validation(format!(
+                "recipients[{index}] exceeds maximum length of {MAX_RECIPIENT_LEN} \
+                 characters (actual: {})",
+                trimmed.len()
+            )));
+        }
         if !is_valid_age_recipient_shape(trimmed) {
             return Err(SeclusorError::Validation(format!(
                 "recipients[{index}] is not a valid age recipient public key"
+            )));
+        }
+        if is_hybrid_recipient_shape(trimmed) {
+            return Err(SeclusorError::Validation(format!(
+                "recipients[{index}] is a hybrid post-quantum key; recipients metadata \
+                 with hybrid keys requires schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
             )));
         }
         normalized.push(trimmed.to_string());
@@ -662,6 +697,54 @@ mod tests {
         assert!(errors
             .iter()
             .any(|e| e.to_string().contains("not a valid age recipient")));
+    }
+
+    #[test]
+    fn hybrid_recipients_require_schema_v1_2_0() {
+        let hybrid = format!("age1pq1{}", "q".repeat(1952));
+        let mut sf = valid_file();
+        sf.schema_version = "v1.1.0".to_string();
+        sf.projects[0].credentials.clear();
+        sf.recipients = Some(vec![hybrid.clone()]);
+        let errors = validate(&sf);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.to_string().contains("hybrid post-quantum key")
+                    && e.to_string().contains("\"v1.2.0\"")),
+            "expected hybrid schema error, got {errors:?}"
+        );
+
+        let err = normalize_recipients(vec![
+            "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
+            hybrid,
+        ])
+        .expect_err("hybrid refused");
+        assert!(
+            err.to_string().contains("recipients[1] is a hybrid"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn recipient_length_is_capped() {
+        let at_cap = format!("age1{}", "q".repeat(MAX_RECIPIENT_LEN - 4));
+        assert!(normalize_recipients(vec![at_cap.clone()]).is_ok());
+        let over = format!("{at_cap}q");
+        let err = normalize_recipients(vec![over.clone()]).expect_err("over cap");
+        assert!(err.to_string().contains("exceeds maximum length"), "{err}");
+
+        let mut sf = valid_file();
+        sf.schema_version = "v1.1.0".to_string();
+        sf.projects[0].credentials.clear();
+        sf.recipients = Some(vec![over]);
+        let errors = validate(&sf);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.to_string().contains("exceeds maximum length")),
+            "{errors:?}"
+        );
     }
 
     #[test]
