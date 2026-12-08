@@ -112,19 +112,31 @@ probe "" "$ws/$keyring"
 printf '\n[lints]\nrust.deprecated = "allow"\n' >>"$ws/$keyring_toml"
 run_case "dotted [lints] key" 1 "$ws" "$COMPILER"
 
-ws="$(fresh_copy)"
-probe "" "$ws/$keyring"
-mkdir -p "$ws/.cargo"
-printf '[build]\nrustflags = ["--cap-lints", "allow"]\n' >"$ws/.cargo/config.toml"
-run_case "cargo config rustflags --cap-lints" 1 "$ws" "$COMPILER"
+# Cargo reads configuration from every ancestor of the working directory, so a
+# config in the scratch copy's parent tests the compiler pinning on its own
+# (a config inside the repository is refused separately below).
+outer_config() {
+    mkdir -p "$tmp/.cargo"
+    cat >"$tmp/.cargo/config.toml"
+}
+clear_outer_config() { rm -rf "$tmp/.cargo"; }
 
-ws="$(fresh_copy)"
-probe "" "$ws/$keyring"
-mkdir -p "$ws/.cargo"
-cat >"$ws/strip.sh" <<'EOF'
-#!/bin/sh
-# Drop --force-warn and its argument, then run rustc.
-rustc="$1"; shift
+# rustc stand-in: drop --force-warn and add --cap-lints allow, for every crate
+# or only for the crate named in $1.
+write_stripper() {
+    printf '#!/bin/sh\nonly="%s"\n' "$1" >"$tmp/strip.sh"
+    cat >>"$tmp/strip.sh" <<'STRIP'
+# As a wrapper, $1 is the real rustc; as build.rustc, use rustc from PATH.
+case "$1" in
+    */rustc | rustc) rustc="$1"; shift ;;
+    *) rustc=rustc ;;
+esac
+if [ -n "$only" ]; then
+    case " $* " in
+        *" --crate-name $only "*) ;;
+        *) exec "$rustc" "$@" ;;
+    esac
+fi
 n=$#
 skip=0
 while [ "$n" -gt 0 ]; do
@@ -137,11 +149,39 @@ while [ "$n" -gt 0 ]; do
     set -- "$@" "$arg"
 done
 exec "$rustc" --cap-lints allow "$@"
-EOF
-chmod +x "$ws/strip.sh"
+STRIP
+    chmod +x "$tmp/strip.sh"
+}
+
+ws="$(fresh_copy)"
+probe "" "$ws/$keyring"
+printf '[build]\nrustflags = ["--cap-lints", "allow"]\n' | outer_config
+run_case "cargo config rustflags --cap-lints" 1 "$ws" "$COMPILER"
+clear_outer_config
+
+ws="$(fresh_copy)"
+probe "" "$ws/$keyring"
+write_stripper ""
 printf '[build]\nrustc-wrapper = "%s"\nrustc-workspace-wrapper = "%s"\n' \
-    "$ws/strip.sh" "$ws/strip.sh" >"$ws/.cargo/config.toml"
+    "$tmp/strip.sh" "$tmp/strip.sh" | outer_config
 run_case "rustc wrapper in cargo config" 1 "$ws" "$COMPILER"
+clear_outer_config
+
+ws="$(fresh_copy)"
+probe "" "$ws/$keyring"
+write_stripper "seclusor_keyring"
+printf '[build]\nrustc = "%s"\n' "$tmp/strip.sh" | outer_config
+run_case "build.rustc stripping one crate (classic.rs still reports)" 1 "$ws" "$COMPILER"
+clear_outer_config
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/crates/seclusor-keyring/.cargo"
+printf '[build]\njobs = 1\n' >"$ws/crates/seclusor-keyring/.cargo/config.toml"
+run_case "cargo configuration inside the repository" 1 "$ws" "cargo configuration in the repository"
+
+ws="$(fresh_copy)"
+printf '[toolchain]\npath = "/tmp/not-a-toolchain"\n' >"$ws/rust-toolchain.toml"
+run_case "rust-toolchain path" 1 "$ws" 'toolchain `path`'
 
 ws="$(fresh_copy)"
 probe "" "$ws/$keyring"
@@ -158,6 +198,30 @@ ws="$(fresh_copy)"
 printf '\n#[cfg(target_os = "none")]\nfn _probe() { let _ = age::x25519::Identity::generate(); }\n' \
     >>"$ws/$keyring"
 run_case "classic identifier in code the host does not compile" 1 "$ws" "$IDENT"
+
+ws="$(fresh_copy)"
+printf 'fn _probe() { let _ = age::x25519::Identity::generate(); }\n' \
+    >"$ws/crates/seclusor-keyring/src/windows_probe.inc"
+printf '\n#[cfg(windows)]\ninclude!("windows_probe.inc");\n' >>"$ws/$keyring"
+run_case "classic identifier in a non-.rs file included only on another platform" 1 "$ws" "$IDENT"
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/docs"
+printf 'fn _probe() {}\n' >"$ws/docs/probe.inc"
+printf '\n#[cfg(windows)]\ninclude!("../../../docs/probe.inc");\n' >>"$ws/$keyring"
+run_case "include! of a file outside the scanned roots" 1 "$ws" "include! of a file outside"
+
+ws="$(fresh_copy)"
+printf '\n#[cfg(windows)]\ninclude!(concat!("probe", ".inc"));\n' >>"$ws/$keyring"
+run_case "include! with a computed path" 1 "$ws" "include! with a computed path"
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/crates/stray/src"
+printf '[package]\nname = "stray"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n' \
+    >"$ws/crates/stray/Cargo.toml"
+printf '#[deprecated]\npub fn old() {}\n#[allow(deprecated)]\npub fn call() { old() }\n' \
+    >"$ws/crates/stray/src/lib.rs"
+run_case "standalone package the check does not compile" 1 "$ws" "package is not compiled by the check"
 
 ws="$(fresh_copy)"
 printf '\n// see x25519 in classic.rs\n' >>"$ws/$keyring"
