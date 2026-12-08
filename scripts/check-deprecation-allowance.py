@@ -1,47 +1,59 @@
 #!/usr/bin/env python3
-"""Keep the deprecation allowance confined to one module.
+"""Keep use of deprecated APIs confined to one module.
 
 The age crate deprecates its classic X25519 types. seclusor keeps classic keys
-supported, and allows that deprecation in exactly one place:
-`crates/seclusor-crypto/src/classic.rs`, with a single `#![allow(deprecated)]`.
+supported and uses those types only in `crates/seclusor-crypto/src/classic.rs`.
 
-This check refuses any other lint allowance that would hide a deprecation:
-- `allow`/`expect` naming `deprecated` or `warnings` in any Rust source
-  (attributes, `cfg_attr`, crate-level), outside the one permitted line;
-- a `[lints]` entry for `deprecated` or `warnings` in any Cargo.toml;
-- any mention of `deprecated` or `--cap-lints`, or `-A`/`--allow` with
-  `warnings`, in Cargo config files, the Makefile or CI workflows (rustflags).
+The check asks the compiler rather than reading lint attributes: it runs
+`cargo check` with `--force-warn deprecated`, which no `allow`, `expect`,
+`[lints]` entry or command-line `-A` can silence, and refuses any `deprecated`
+diagnostic in seclusor's own packages whose primary span is outside
+classic.rs. Rust flags are pinned through `CARGO_ENCODED_RUSTFLAGS`, which
+takes precedence over every config and environment source, and rustc wrappers
+are disabled. A run that reports nothing from classic.rs did not take effect
+and cannot pass.
+
+Two textual rules cover code the host does not compile (for example another
+platform's `cfg`) and flags that could change lint levels per package:
+- the identifier `x25519` may appear only in classic.rs (any `.rs` file under
+  crates/ or bindings/, comments included);
+- no Cargo.toml may contain `rustflags` or `cargo-features`.
 
 Exit 0 when confined, 1 on a violation, 2 when the check cannot run.
 """
 
 import argparse
+import json
 import os
 import re
+import subprocess
 import sys
 
 PERMITTED_FILE = os.path.join("crates", "seclusor-crypto", "src", "classic.rs")
-PERMITTED_LINE = "#![allow(deprecated)]"
+MANIFESTS = (
+    "Cargo.toml",
+    os.path.join("bindings", "typescript", "native", "Cargo.toml"),
+)
 SKIP_DIRS = {"target", "node_modules", ".git"}
 SOURCE_ROOTS = ("crates", "bindings")
+CLASSIC_TOKEN = re.compile(r"(?<![A-Za-z0-9_])x25519(?![A-Za-z0-9_])")
+MANIFEST_TOKEN = re.compile(r"rustflags|cargo-features")
+# Environment that could change which compiler runs or which flags it gets.
+SCRUBBED_ENV = (
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "RUSTC",
+    "CARGO_BUILD_RUSTC",
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+)
 
-# allow(...)/expect(...) whose argument list names deprecated or warnings.
-# Attribute argument lists may span lines, so match across newlines.
-LINT_ATTR = re.compile(
-    r"\b(?:allow|expect)\s*\(([^()]*)\)",
-    re.S,
-)
-LINT_NAMES = re.compile(r"(?<![\w:])(?:deprecated|warnings)(?![\w])")
-CARGO_LINT_KEY = re.compile(r"^\s*(?:deprecated|warnings)\s*=", re.M)
-# Cargo config rustflags may split a flag across array items ("-A", "deprecated"),
-# so any mention of the lint name is refused there.
-CONFIG_FLAG = re.compile(
-    r"(?<![\w-])deprecated(?![\w-])|--cap-lints|(?:-A|--allow)[\"',=\s]*warnings\b"
-)
-# In the Makefile and workflows, only rustflags-shaped allowances are refused.
-BUILD_FLAG = re.compile(
-    r"(?:-A|--allow)[\"',=\s]*(?:deprecated|warnings)\b|--cap-lints"
-)
+
+class CannotRun(Exception):
+    pass
 
 
 def walk(root, top, suffixes=None, names=None):
@@ -55,110 +67,174 @@ def walk(root, top, suffixes=None, names=None):
                 yield os.path.join(dirpath, name)
 
 
-def strip_comments(text):
-    # Remove // line comments and /* */ block comments so prose cannot match.
-    text = re.sub(
-        r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S
-    )
-    return re.sub(r"//[^\n]*", "", text)
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError) as err:
+        raise CannotRun(f"cannot read {path}: {err}") from err
 
 
-def check(root):
+def line_of(text, offset):
+    return text.count("\n", 0, offset) + 1
+
+
+def textual_violations(root, permitted):
     violations = []
-    permitted_seen = 0
-    if not os.path.isfile(os.path.join(root, "Cargo.toml")):
-        raise FileNotFoundError(f"no Cargo.toml at {root}")
-    permitted_path = os.path.join(root, PERMITTED_FILE)
-    if not os.path.isfile(permitted_path):
-        raise FileNotFoundError(f"missing {PERMITTED_FILE}")
-
     for top in SOURCE_ROOTS:
         for path in walk(root, top, suffixes=(".rs",)):
-            rel = os.path.relpath(path, root)
-            with open(path, encoding="utf-8") as fh:
-                text = strip_comments(fh.read())
-            for m in LINT_ATTR.finditer(text):
-                if not LINT_NAMES.search(m.group(1)):
-                    continue
-                line_no = text.count("\n", 0, m.start()) + 1
-                line = text.splitlines()[line_no - 1].strip()
-                if rel == PERMITTED_FILE and line == PERMITTED_LINE:
-                    permitted_seen += 1
-                    continue
+            if os.path.realpath(path) == permitted:
+                continue
+            text = read(path)
+            for match in CLASSIC_TOKEN.finditer(text):
+                rel = os.path.relpath(path, root)
                 violations.append(
-                    f"{rel}:{line_no}: lint allowance hides deprecations: {line}"
+                    f"{rel}:{line_of(text, match.start())}: classic key API "
+                    "identifier outside classic.rs"
                 )
-
     manifests = [os.path.join(root, "Cargo.toml")]
     for top in SOURCE_ROOTS:
         manifests.extend(walk(root, top, names={"Cargo.toml"}))
     for path in manifests:
-        rel = os.path.relpath(path, root)
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
-        in_lints = False
-        for line_no, line in enumerate(text.splitlines(), 1):
-            stripped = line.split("#", 1)[0].strip()
-            if stripped.startswith("["):
-                in_lints = "lints" in stripped
-                continue
-            if in_lints and CARGO_LINT_KEY.match(stripped):
-                violations.append(
-                    f"{rel}:{line_no}: [lints] entry hides deprecations: {stripped}"
-                )
-
-    configs = []
-    for top in ("", *SOURCE_ROOTS):
-        for path in walk(root, top or ".", names={"config.toml", "config"}):
-            if os.sep + ".cargo" + os.sep in path:
-                configs.append(path)
-    for path in sorted(set(configs)):
-        rel = os.path.relpath(path, root)
-        with open(path, encoding="utf-8") as fh:
-            for line_no, line in enumerate(fh, 1):
-                if CONFIG_FLAG.search(line.split("#", 1)[0]):
-                    violations.append(
-                        f"{rel}:{line_no}: rustflags hide deprecations: {line.strip()}"
-                    )
-
-    build_files = [os.path.join(root, "Makefile")]
-    build_files.extend(
-        walk(root, os.path.join(".github", "workflows"), suffixes=(".yml", ".yaml"))
-    )
-    for path in build_files:
         if not os.path.isfile(path):
             continue
-        rel = os.path.relpath(path, root)
-        with open(path, encoding="utf-8") as fh:
-            for line_no, line in enumerate(fh, 1):
-                if BUILD_FLAG.search(line.split("#", 1)[0]):
-                    violations.append(
-                        f"{rel}:{line_no}: build flags hide deprecations: {line.strip()}"
-                    )
-
-    if permitted_seen != 1:
-        violations.append(
-            f"{PERMITTED_FILE}: expected exactly one `{PERMITTED_LINE}`, found {permitted_seen}"
-        )
+        text = read(path)
+        for match in MANIFEST_TOKEN.finditer(text):
+            rel = os.path.relpath(path, root)
+            violations.append(
+                f"{rel}:{line_of(text, match.start())}: `{match.group(0)}` in a manifest"
+            )
     return violations
+
+
+def compiler_env():
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in SCRUBBED_ENV
+        and not (key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"))
+    }
+    env["CARGO_ENCODED_RUSTFLAGS"] = "--force-warn\x1fdeprecated"
+    env["RUSTC_WRAPPER"] = ""
+    env["RUSTC_WORKSPACE_WRAPPER"] = ""
+    return env
+
+
+def compiler_findings(root, manifest, target_dir, permitted):
+    """Return (violations, count of permitted diagnostics) for one manifest."""
+    manifest_path = os.path.join(root, manifest)
+    if not os.path.isfile(manifest_path):
+        raise CannotRun(f"missing {manifest}")
+    workspace_dir = os.path.dirname(manifest_path)
+    cmd = [
+        "cargo",
+        "--config",
+        'build.rustc-wrapper=""',
+        "--config",
+        'build.rustc-workspace-wrapper=""',
+        "check",
+        "--manifest-path",
+        manifest_path,
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--locked",
+        "--message-format=json",
+        "--target-dir",
+        target_dir,
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=workspace_dir,
+        env=compiler_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
+        raise CannotRun(f"cargo check failed for {manifest}:\n{tail}")
+
+    violations = []
+    permitted_hits = 0
+    for line in proc.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") != "compiler-message":
+            continue
+        if not str(message.get("package_id", "")).startswith("path+file://"):
+            continue
+        diagnostic = message.get("message") or {}
+        if (diagnostic.get("code") or {}).get("code") != "deprecated":
+            continue
+        spans = [s for s in diagnostic.get("spans", []) if s.get("is_primary")]
+        if not spans:
+            violations.append(f"{manifest}: deprecated use without a source location")
+            continue
+        for span in spans:
+            name = span.get("file_name", "")
+            path = name if os.path.isabs(name) else os.path.join(workspace_dir, name)
+            if os.path.realpath(path) == permitted:
+                permitted_hits += 1
+                continue
+            shown = os.path.relpath(os.path.realpath(path), root)
+            text = diagnostic.get("message", "").splitlines()[0]
+            violations.append(f"{shown}:{span.get('line_start')}: {text}")
+    return violations, permitted_hits
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--root", default=os.path.join(os.path.dirname(__file__), ".."))
+    parser.add_argument("--root", default=os.getcwd())
+    parser.add_argument(
+        "--target-dir",
+        help="cargo target directory (default: <root>/target/deprecation-check)",
+    )
+    parser.add_argument(
+        "--skip-typescript",
+        action="store_true",
+        help="check only the root workspace (negative controls)",
+    )
     args = parser.parse_args()
+    root = os.path.realpath(args.root)
+    target_dir = args.target_dir or os.path.join(root, "target", "deprecation-check")
+    permitted = os.path.realpath(os.path.join(root, PERMITTED_FILE))
+
+    violations = []
     try:
-        violations = check(os.path.abspath(args.root))
-    except Exception as exc:  # noqa: BLE001 - any failure to run is exit 2
-        print(
-            f"[error] deprecation allowance check could not run: {exc}", file=sys.stderr
-        )
-        return 2
+        if not os.path.isfile(permitted):
+            raise CannotRun(f"missing {PERMITTED_FILE}")
+        violations = textual_violations(root, permitted)
+        manifests = MANIFESTS[:1] if args.skip_typescript else MANIFESTS
+        for manifest in manifests:
+            found, permitted_hits = compiler_findings(
+                root, manifest, target_dir, permitted
+            )
+            violations.extend(found)
+            if permitted_hits == 0:
+                raise CannotRun(
+                    f"no deprecated diagnostics from {PERMITTED_FILE} for {manifest}; "
+                    "--force-warn did not take effect"
+                )
+    except CannotRun as err:
+        print(f"[check-deprecation-allowance] cannot run: {err}", file=sys.stderr)
+        if not violations:
+            return 2
+        # A violation already found decides the result.
+
     if violations:
-        for v in violations:
-            print(f"[violation] {v}", file=sys.stderr)
+        for violation in sorted(set(violations)):
+            print(f"[check-deprecation-allowance] {violation}", file=sys.stderr)
+        print(
+            "[check-deprecation-allowance] deprecated APIs may be used only in "
+            f"{PERMITTED_FILE}",
+            file=sys.stderr,
+        )
         return 1
-    print(f"[ok] deprecation allowance confined to {PERMITTED_FILE}")
+    print("[check-deprecation-allowance] deprecated API use is confined to classic.rs")
     return 0
 
 
