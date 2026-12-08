@@ -8,53 +8,58 @@ The check asks the compiler rather than reading lint attributes: it runs
 `cargo check` with `--force-warn deprecated`, which no `allow`, `expect`,
 `[lints]` entry or command-line `-A` can silence, and refuses any `deprecated`
 diagnostic in seclusor's own packages whose primary span is outside
-classic.rs. Rust flags are pinned through `CARGO_ENCODED_RUSTFLAGS`, which
-takes precedence over every config and environment source, and rustc wrappers
-are disabled. A run that reports nothing from classic.rs did not take effect
-and cannot pass.
+classic.rs. It checks each workspace for one target per supported operating
+system (CHECK_TARGETS), so platform-specific code is compiled too. Rust flags
+are pinned through `CARGO_ENCODED_RUSTFLAGS`, which takes precedence over every
+config and environment source; rustc wrappers are disabled; `build.rustc` is
+the toolchain's own rustc (from `rustc --print sysroot`); and the
+unstable-feature switches are removed from the environment. A run in which
+classic.rs reports nothing did not take effect and cannot pass.
 
-The compiler is pinned too: `build.rustc` is set to the toolchain's own rustc
-(from `rustc --print sysroot`), and the unstable-feature switches are removed
-from the environment.
-
-Textual rules cover what the host does not compile (for example another
-platform's `cfg`) and what could change the compiler or its flags:
-- the identifier `x25519` may appear only in classic.rs, in any text file under
-  crates/ or bindings/ (comments included; lockfiles excepted);
-- `include!` takes a literal path inside crates/ or bindings/, or
-  `concat!(env!("OUT_DIR"), ...)`;
-- no Cargo.toml may contain `rustflags` or `cargo-features`;
-- no cargo configuration file may exist inside the repository, and
-  rust-toolchain files may not name a toolchain `path`;
+Textual and structural rules cover configurations the check does not compile
+(other architectures, release-only or feature-negated code) and inputs that
+could change the compiler or its flags. They read the files a commit can carry
+(tracked and untracked, not ignored):
+- the identifier `x25519` may appear only in classic.rs, in any UTF-8 file under
+  crates/ or bindings/ and in every source file the compiler read (comments
+  included; the two Cargo.lock files excepted);
+- no Cargo.toml may set `rustflags` or `cargo-features`, at any level;
+- no cargo configuration file may exist inside the repository;
+- a rust-toolchain file may set only `channel`, `components`, `targets` and
+  `profile`;
 - every package manifest in the repository must be compiled by the check.
 
 Exit 0 when confined, 1 on a violation, 2 when the check cannot run.
 """
 
 import argparse
+import glob
 import json
 import os
 import re
 import subprocess
 import sys
+import tomllib
 
 PERMITTED_FILE = os.path.join("crates", "seclusor-crypto", "src", "classic.rs")
 MANIFESTS = (
     "Cargo.toml",
     os.path.join("bindings", "typescript", "native", "Cargo.toml"),
 )
-SKIP_DIRS = {"target", "node_modules", ".git"}
+LOCKFILES = tuple(os.path.join(os.path.dirname(m), "Cargo.lock") for m in MANIFESTS)
+# One target per supported operating system.
+CHECK_TARGETS = (
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+)
 SOURCE_ROOTS = ("crates", "bindings")
 CLASSIC_TOKEN = re.compile(r"(?<![A-Za-z0-9_])x25519(?![A-Za-z0-9_])")
-MANIFEST_TOKEN = re.compile(r"rustflags|cargo-features")
-INCLUDE_MACRO = re.compile(r"(?<![A-Za-z0-9_])include\s*!\s*[(\[{]")
-INCLUDE_LITERAL = re.compile(r'\s*"([^"\\]+)"')
-INCLUDE_OUT_DIR = re.compile(r'\s*concat\s*!\s*\(\s*env\s*!\s*\(\s*"OUT_DIR"\s*\)')
-TOOLCHAIN_PATH = re.compile(r"^\s*path\s*=", re.M)
-TOOLCHAIN_FILES = ("rust-toolchain", "rust-toolchain.toml")
-CARGO_CONFIG_FILES = ("config", "config.toml")
-# Directories outside the scan: build output, dependencies, VCS and local state.
-ROOT_SKIP_DIRS = SKIP_DIRS | {".plans"}
+MANIFEST_KEYS = ("rustflags", "cargo-features")
+TOOLCHAIN_NAMES = ("rust-toolchain", "rust-toolchain.toml")
+TOOLCHAIN_KEYS = {"channel", "components", "targets", "profile"}
+BARE_CHANNEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+CARGO_CONFIG_NAMES = ("config", "config.toml")
 # Environment that could change which compiler runs, which flags it gets, or
 # whether unstable features are enabled.
 SCRUBBED_ENV = (
@@ -77,132 +82,170 @@ class CannotRun(Exception):
     pass
 
 
-def walk(root, top, suffixes=None, names=None):
-    base = os.path.join(root, top)
-    if not os.path.isdir(base):
-        return
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for name in filenames:
-            if (suffixes and name.endswith(suffixes)) or (names and name in names):
-                yield os.path.join(dirpath, name)
-
-
-def read(path):
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return handle.read()
-    except (OSError, UnicodeDecodeError) as err:
-        raise CannotRun(f"cannot read {path}: {err}") from err
-
-
 def line_of(text, offset):
     return text.count("\n", 0, offset) + 1
 
 
-def read_text_or_none(path):
-    """File contents as text, or None for a binary or non-UTF-8 file.
-
-    rustc only includes UTF-8 source, so such a file cannot carry code.
-    """
+def read_bytes(path):
     try:
         with open(path, "rb") as handle:
-            data = handle.read()
+            return handle.read()
     except OSError as err:
         raise CannotRun(f"cannot read {path}: {err}") from err
-    if b"\0" in data:
-        return None
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
 
 
-def walk_all(root, skip=SKIP_DIRS):
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in skip]
-        for name in filenames:
-            yield os.path.join(dirpath, name)
+def within(path, base):
+    return path == base or path.startswith(base + os.sep)
 
 
-def include_violations(path, text, root):
-    rel = os.path.relpath(path, root)
-    allowed = [os.path.realpath(os.path.join(root, top)) for top in SOURCE_ROOTS]
-    found = []
-    for match in INCLUDE_MACRO.finditer(text):
-        rest = text[match.end() :]
-        where = f"{rel}:{line_of(text, match.start())}"
-        if INCLUDE_OUT_DIR.match(rest):
-            continue
-        literal = INCLUDE_LITERAL.match(rest)
-        if not literal:
-            found.append(f"{where}: include! with a computed path")
-            continue
-        target = os.path.realpath(os.path.join(os.path.dirname(path), literal.group(1)))
-        if not any(target.startswith(base + os.sep) for base in allowed):
-            found.append(f"{where}: include! of a file outside crates/ and bindings/")
-    return found
+def repository_files(root, target_dir):
+    """Real paths of the files a commit can carry.
 
-
-def textual_violations(root, permitted):
-    violations = []
-    for top in SOURCE_ROOTS:
-        base = os.path.join(root, top)
-        if not os.path.isdir(base):
-            continue
-        for path in walk_all(base):
-            if (
-                os.path.realpath(path) == permitted
-                or os.path.basename(path) == "Cargo.lock"
-            ):
-                continue
-            text = read_text_or_none(path)
-            if text is None:
-                continue
-            rel = os.path.relpath(path, root)
-            for match in CLASSIC_TOKEN.finditer(text):
-                violations.append(
-                    f"{rel}:{line_of(text, match.start())}: classic key API "
-                    "identifier outside classic.rs"
-                )
-            if path.endswith(".rs"):
-                violations.extend(include_violations(path, text, root))
-
-    for path in walk_all(root, ROOT_SKIP_DIRS):
-        parent = os.path.basename(os.path.dirname(path))
-        if parent == ".cargo" and os.path.basename(path) in CARGO_CONFIG_FILES:
-            violations.append(
-                f"{os.path.relpath(path, root)}: cargo configuration in the repository"
+    In a git work tree: tracked files plus untracked files that are not
+    ignored. Elsewhere (a scratch copy): every file except VCS data and the
+    check's own build output.
+    """
+    proc = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--show-toplevel"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and os.path.realpath(proc.stdout.strip()) == root:
+        listed = subprocess.run(
+            [
+                "git",
+                "-C",
+                root,
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if listed.returncode != 0:
+            raise CannotRun(
+                f"git ls-files failed: {listed.stderr.decode(errors='replace')}"
             )
-    for name in TOOLCHAIN_FILES:
-        path = os.path.join(root, name)
-        if os.path.isfile(path) and TOOLCHAIN_PATH.search(read(path)):
-            violations.append(f"{name}: toolchain `path` in a rust-toolchain file")
+        names = [
+            n for n in listed.stdout.decode("utf-8", "surrogateescape").split("\0") if n
+        ]
+        paths = (os.path.join(root, n) for n in names)
+        return sorted({os.path.realpath(p) for p in paths if os.path.isfile(p)})
+    found = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d != ".git"
+            and not within(os.path.realpath(os.path.join(dirpath, d)), target_dir)
+        ]
+        for name in filenames:
+            found.add(os.path.realpath(os.path.join(dirpath, name)))
+    return sorted(found)
 
-    manifests = [os.path.join(root, "Cargo.toml")]
-    for top in SOURCE_ROOTS:
-        manifests.extend(walk(root, top, names={"Cargo.toml"}))
-    for path in manifests:
-        if not os.path.isfile(path):
+
+def parse_toml(path, root, violations):
+    rel = os.path.relpath(path, root)
+    try:
+        return tomllib.loads(read_bytes(path).decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
+        violations.append(f"{rel}: does not parse as TOML ({err})")
+        return None
+
+
+def keys_named(value, names, trail=()):
+    """Dotted paths of every key in `names`, at any depth of a TOML document."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            here = trail + (key,)
+            if key in names:
+                yield ".".join(here)
+            yield from keys_named(child, names, here)
+    elif isinstance(value, list):
+        for child in value:
+            yield from keys_named(child, names, trail)
+
+
+def toolchain_violations(path, root):
+    rel = os.path.relpath(path, root)
+    data = read_bytes(path)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"{rel}: rust-toolchain file is not UTF-8"]
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        parsed = None
+    if parsed is None:
+        # The legacy one-line form names a channel.
+        if os.path.basename(
+            path
+        ).lower() == "rust-toolchain" and BARE_CHANNEL.fullmatch(text.strip()):
+            return []
+        return [f"{rel}: rust-toolchain file is neither TOML nor a bare channel name"]
+    toolchain = parsed.get("toolchain")
+    if set(parsed) != {"toolchain"} or not isinstance(toolchain, dict):
+        return [f"{rel}: rust-toolchain file must contain only a [toolchain] table"]
+    extra = sorted(set(toolchain) - TOOLCHAIN_KEYS)
+    if extra:
+        return [f"{rel}: rust-toolchain key(s) {', '.join(extra)} not permitted"]
+    if not isinstance(toolchain.get("channel", ""), str):
+        return [f"{rel}: rust-toolchain channel must be a string"]
+    return []
+
+
+def structural_violations(root, files):
+    """Rules on manifests, cargo configuration and toolchain files.
+
+    Returns (violations, real paths of manifests that declare a package).
+    """
+    violations = []
+    packages = []
+    for path in files:
+        rel = os.path.relpath(path, root)
+        name = os.path.basename(path).lower()
+        parent = os.path.basename(os.path.dirname(path)).lower()
+        if parent == ".cargo" and name in CARGO_CONFIG_NAMES:
+            violations.append(f"{rel}: cargo configuration in the repository")
+        if name in TOOLCHAIN_NAMES:
+            violations.extend(toolchain_violations(path, root))
+        if name == "cargo.toml":
+            data = parse_toml(path, root, violations)
+            if data is None:
+                continue
+            for key in keys_named(data, MANIFEST_KEYS):
+                violations.append(f"{rel}: `{key}` in a manifest")
+            if "package" in data:
+                packages.append(path)
+    return violations, packages
+
+
+def token_violations(root, files, compiler_sources, permitted):
+    exempt = {permitted} | {os.path.realpath(os.path.join(root, f)) for f in LOCKFILES}
+    roots = [os.path.realpath(os.path.join(root, top)) for top in SOURCE_ROOTS]
+    scanned = {p for p in files if any(within(p, base) for base in roots)}
+    scanned |= set(compiler_sources)
+    violations = []
+    for path in sorted(scanned - exempt):
+        try:
+            # rustc reads only UTF-8 source.
+            text = read_bytes(path).decode("utf-8")
+        except UnicodeDecodeError:
             continue
-        text = read(path)
-        for match in MANIFEST_TOKEN.finditer(text):
-            rel = os.path.relpath(path, root)
+        rel = os.path.relpath(path, root)
+        for match in CLASSIC_TOKEN.finditer(text):
             violations.append(
-                f"{rel}:{line_of(text, match.start())}: `{match.group(0)}` in a manifest"
+                f"{rel}:{line_of(text, match.start())}: classic key API identifier "
+                "outside classic.rs"
             )
     return violations
-
-
-def package_manifests(root):
-    """Every Cargo.toml in the repository that declares a package."""
-    found = []
-    for path in walk_all(root, ROOT_SKIP_DIRS):
-        if os.path.basename(path) != "Cargo.toml":
-            continue
-        if re.search(r"^\s*\[package\]", read(path), re.M):
-            found.append(os.path.realpath(path))
-    return found
 
 
 def compiler_env():
@@ -220,10 +263,9 @@ def compiler_env():
     return env
 
 
-def toolchain_rustc(root):
-    """Absolute path of the toolchain's rustc, resolved without config or env."""
+def run_rustc(root, rustc, *args):
     proc = subprocess.run(
-        ["rustc", "--print", "sysroot"],
+        [rustc, *args],
         cwd=root,
         env=compiler_env(),
         stdout=subprocess.PIPE,
@@ -232,16 +274,70 @@ def toolchain_rustc(root):
         check=False,
     )
     if proc.returncode != 0:
-        raise CannotRun(f"rustc --print sysroot failed: {proc.stderr.strip()}")
+        raise CannotRun(f"{rustc} {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def toolchain_rustc(root):
+    """Absolute path of the toolchain's rustc, resolved without config or env."""
+    sysroot = run_rustc(root, "rustc", "--print", "sysroot")
     exe = "rustc.exe" if os.name == "nt" else "rustc"
-    path = os.path.join(proc.stdout.strip(), "bin", exe)
+    path = os.path.join(sysroot, "bin", exe)
     if not os.path.isfile(path):
         raise CannotRun(f"toolchain rustc not found at {path}")
     return path
 
 
-def compiler_findings(root, manifest, target_dir, permitted, rustc):
-    """Return (violations, permitted diagnostic count, compiled manifests)."""
+def ensure_targets_installed(root, rustc, targets):
+    missing = [
+        t
+        for t in targets
+        if not os.path.isdir(
+            run_rustc(root, rustc, "--print", "target-libdir", "--target", t)
+        )
+    ]
+    if missing:
+        raise CannotRun(
+            f"standard library missing for {', '.join(missing)}; "
+            f"install with: rustup target add {' '.join(missing)}"
+        )
+
+
+def dep_info_files(artifact):
+    """Dep-info files written next to a compiler artifact."""
+    found = []
+    for name in artifact.get("filenames") or []:
+        directory, base = os.path.split(name)
+        if base.startswith("build-script-build"):
+            found.extend(glob.glob(os.path.join(directory, "build_script_build-*.d")))
+            continue
+        stem = os.path.splitext(base)[0]
+        candidates = [stem]
+        if stem.startswith("lib"):
+            candidates.append(stem[3:])
+        found.extend(
+            os.path.join(directory, c + ".d")
+            for c in candidates
+            if os.path.isfile(os.path.join(directory, c + ".d"))
+        )
+    return found
+
+
+def dep_info_sources(path, workspace_dir):
+    """Source files listed in a rustc dep-info file."""
+    sources = set()
+    for line in read_bytes(path).decode("utf-8", "surrogateescape").splitlines():
+        # Each input appears on its own `path:` line.
+        if not line.endswith(":") or line.startswith("#"):
+            continue
+        name = line[:-1].replace("\\ ", " ")
+        full = name if os.path.isabs(name) else os.path.join(workspace_dir, name)
+        sources.add(os.path.realpath(full))
+    return sources
+
+
+def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
+    """Return (violations, permitted diagnostic count, compiled manifests, sources)."""
     manifest_path = os.path.join(root, manifest)
     if not os.path.isfile(manifest_path):
         raise CannotRun(f"missing {manifest}")
@@ -261,6 +357,8 @@ def compiler_findings(root, manifest, target_dir, permitted, rustc):
         "--all-targets",
         "--all-features",
         "--locked",
+        "--target",
+        target,
         "--message-format=json",
         "--target-dir",
         target_dir,
@@ -276,11 +374,12 @@ def compiler_findings(root, manifest, target_dir, permitted, rustc):
     )
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
-        raise CannotRun(f"cargo check failed for {manifest}:\n{tail}")
+        raise CannotRun(f"cargo check failed for {manifest} ({target}):\n{tail}")
 
     violations = []
     permitted_hits = 0
     compiled = set()
+    sources = set()
     for line in proc.stdout.splitlines():
         try:
             message = json.loads(line)
@@ -290,6 +389,13 @@ def compiler_findings(root, manifest, target_dir, permitted, rustc):
             continue
         if message.get("reason") == "compiler-artifact":
             compiled.add(os.path.realpath(message.get("manifest_path", "")))
+            infos = dep_info_files(message)
+            if not infos:
+                raise CannotRun(
+                    f"no dep-info for {message.get('target', {}).get('name')} ({target})"
+                )
+            for info in infos:
+                sources |= dep_info_sources(info, workspace_dir)
             continue
         if message.get("reason") != "compiler-message":
             continue
@@ -308,8 +414,8 @@ def compiler_findings(root, manifest, target_dir, permitted, rustc):
                 continue
             shown = os.path.relpath(os.path.realpath(path), root)
             text = diagnostic.get("message", "").splitlines()[0]
-            violations.append(f"{shown}:{span.get('line_start')}: {text}")
-    return violations, permitted_hits, compiled
+            violations.append(f"{shown}:{span.get('line_start')}: {text} ({target})")
+    return violations, permitted_hits, compiled, sources
 
 
 def main():
@@ -324,39 +430,60 @@ def main():
         action="store_true",
         help="check only the root workspace (negative controls)",
     )
+    parser.add_argument(
+        "--target",
+        action="append",
+        dest="targets",
+        help="check only this target (repeatable; negative controls)",
+    )
     args = parser.parse_args()
     root = os.path.realpath(args.root)
-    target_dir = args.target_dir or os.path.join(root, "target", "deprecation-check")
+    target_dir = os.path.realpath(
+        args.target_dir or os.path.join(root, "target", "deprecation-check")
+    )
     permitted = os.path.realpath(os.path.join(root, PERMITTED_FILE))
+    targets = tuple(args.targets or CHECK_TARGETS)
 
     violations = []
     try:
         if not os.path.isfile(permitted):
             raise CannotRun(f"missing {PERMITTED_FILE}")
-        violations = textual_violations(root, permitted)
+        files = repository_files(root, target_dir)
+        violations, packages = structural_violations(root, files)
+        # Token rule on the repository files now, so a violation found there
+        # decides the result even when the compiler cannot run.
+        violations.extend(token_violations(root, files, (), permitted))
         manifests = MANIFESTS[:1] if args.skip_typescript else MANIFESTS
         rustc = toolchain_rustc(root)
+        ensure_targets_installed(root, rustc, targets)
         compiled = set()
+        sources = set()
         for manifest in manifests:
-            found, permitted_hits, built = compiler_findings(
-                root, manifest, target_dir, permitted, rustc
-            )
-            violations.extend(found)
-            compiled |= built
-            if permitted_hits == 0:
-                raise CannotRun(
-                    f"no deprecated diagnostics from {PERMITTED_FILE} for {manifest}; "
-                    "--force-warn did not take effect"
+            for target in targets:
+                found, permitted_hits, built, read = compiler_findings(
+                    root, manifest, target, target_dir, permitted, rustc
                 )
+                violations.extend(found)
+                compiled |= built
+                sources |= read
+                if permitted_hits == 0:
+                    raise CannotRun(
+                        f"no deprecated diagnostics from {PERMITTED_FILE} for {manifest} "
+                        f"({target}); --force-warn did not take effect"
+                    )
+        # Every source file the compiler read inside the repository, wherever
+        # it lives; build output in the target directory is compiled code.
+        read_in_repo = {
+            p for p in sources if within(p, root) and not within(p, target_dir)
+        }
+        violations.extend(token_violations(root, (), read_in_repo, permitted))
         skipped = [
             os.path.realpath(os.path.dirname(os.path.join(root, m)))
             for m in MANIFESTS
             if m not in manifests
         ]
-        for path in package_manifests(root):
-            if path in compiled:
-                continue
-            if any(path.startswith(base + os.sep) for base in skipped):
+        for path in packages:
+            if path in compiled or any(within(path, base) for base in skipped):
                 continue
             violations.append(
                 f"{os.path.relpath(path, root)}: package is not compiled by the check"

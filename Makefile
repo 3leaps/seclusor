@@ -569,7 +569,7 @@ check-age-boundary: ## Static guard: only seclusor-crypto depends on the age cra
 	@echo "Proving the age boundary guard rejects bypasses..."
 	./scripts/negative-control-age-boundary.sh
 
-check-deprecation-allowance: ## Compiler guard: deprecated APIs (age classic X25519) are used only in seclusor-crypto classic.rs
+check-deprecation-allowance: ## Compiler guard: deprecated APIs (age classic X25519) are used only in seclusor-crypto classic.rs (macOS, Windows and Linux targets)
 	@echo "Checking deprecated API use is confined to classic.rs..."
 	python3 scripts/check-deprecation-allowance.py
 	@echo "Proving the deprecation guard rejects bypasses..."

@@ -14,6 +14,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 # Shared across controls so only the scratch workspace crates rebuild.
 target="$tmp/target"
+# Controls check the host target unless a case names another.
+HOST="$(rustc -vV | sed -n 's/^host: //p')"
+WINDOWS="x86_64-pc-windows-msvc"
+targets="$HOST"
 
 log() { printf '[negative-control-deprecation-allowance] %s\n' "$*" >&2; }
 
@@ -29,14 +33,20 @@ fresh_copy() {
     printf '%s\n' "$dst"
 }
 
+# NC_ONLY=<extended regex> runs only the controls whose names match.
+selected() { [ -z "${NC_ONLY:-}" ] || printf '%s\n' "$1" | grep -qE -- "$NC_ONLY"; }
+
 # run_case NAME WANT_EXIT WORKSPACE WANT_REASON [ENV=VALUE...]
 # WANT_REASON must appear in the guard's stderr (empty: not checked).
 run_case() {
     local name="$1" want="$2" ws="$3" reason="$4"
     shift 4
+    selected "$name" || return 0
     set +e
+    local target_args=()
+    for t in $targets; do target_args+=(--target "$t"); done
     env "$@" python3 "$GUARD" --root "$ws" --target-dir "$target" --skip-typescript \
-        >/dev/null 2>"$tmp/stderr"
+        "${target_args[@]}" >/dev/null 2>"$tmp/stderr"
     local rc=$?
     set -e
     check_result "$name" "$want" "$rc" "$reason"
@@ -180,8 +190,12 @@ printf '[build]\njobs = 1\n' >"$ws/crates/seclusor-keyring/.cargo/config.toml"
 run_case "cargo configuration inside the repository" 1 "$ws" "cargo configuration in the repository"
 
 ws="$(fresh_copy)"
-printf '[toolchain]\npath = "/tmp/not-a-toolchain"\n' >"$ws/rust-toolchain.toml"
-run_case "rust-toolchain path" 1 "$ws" 'toolchain `path`'
+printf '[toolchain]\n"path" = "/tmp/not-a-toolchain"\n' >"$ws/rust-toolchain.toml"
+run_case "rust-toolchain quoted path key" 1 "$ws" "rust-toolchain key(s) path not permitted"
+
+ws="$(fresh_copy)"
+printf '/tmp/not-a-toolchain\n' >"$ws/rust-toolchain"
+run_case "legacy rust-toolchain naming a path" 1 "$ws" "neither TOML nor a bare channel name"
 
 ws="$(fresh_copy)"
 probe "" "$ws/$keyring"
@@ -199,25 +213,60 @@ printf '\n#[cfg(target_os = "none")]\nfn _probe() { let _ = age::x25519::Identit
     >>"$ws/$keyring"
 run_case "classic identifier in code the host does not compile" 1 "$ws" "$IDENT"
 
+# A classic call in code no checked configuration compiles.
+OFF='#[cfg(target_os = "none")]\nfn _off() { let _ = age::x25519::Identity::generate(); }\n'
+
 ws="$(fresh_copy)"
-printf 'fn _probe() { let _ = age::x25519::Identity::generate(); }\n' \
-    >"$ws/crates/seclusor-keyring/src/windows_probe.inc"
-printf '\n#[cfg(windows)]\ninclude!("windows_probe.inc");\n' >>"$ws/$keyring"
-run_case "classic identifier in a non-.rs file included only on another platform" 1 "$ws" "$IDENT"
+printf 'fn _probe() {}\n// \000\n'"$OFF" >"$ws/crates/seclusor-keyring/src/nul_probe.inc"
+run_case "classic identifier in a source file containing NUL" 1 "$ws" "$IDENT"
+
+ws="$(fresh_copy)"
+printf "$OFF" >"$ws/crates/seclusor-keyring/src/Cargo.lock"
+run_case "classic identifier in a file named Cargo.lock" 1 "$ws" "$IDENT"
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/bindings/typescript/node_modules/probe"
+printf "$OFF" >"$ws/bindings/typescript/node_modules/probe/probe.rs"
+run_case "classic identifier under node_modules" 1 "$ws" "node_modules/probe/probe.rs"
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/crates/seclusor-keyring/target"
+printf "$OFF" >"$ws/crates/seclusor-keyring/target/probe.rs"
+run_case "classic identifier in a nested target directory" 1 "$ws" "seclusor-keyring/target/probe.rs"
 
 ws="$(fresh_copy)"
 mkdir -p "$ws/docs"
-printf 'fn _probe() {}\n' >"$ws/docs/probe.inc"
-printf '\n#[cfg(windows)]\ninclude!("../../../docs/probe.inc");\n' >>"$ws/$keyring"
-run_case "include! of a file outside the scanned roots" 1 "$ws" "include! of a file outside"
+printf "$OFF" >"$ws/docs/probe.md"
+printf '\n#[path = "../../../docs/probe.md"]\nmod _probe;\n' >>"$ws/$keyring"
+run_case "#[path] module outside crates/ and bindings/" 1 "$ws" "docs/probe.md"
 
 ws="$(fresh_copy)"
-printf '\n#[cfg(windows)]\ninclude!(concat!("probe", ".inc"));\n' >>"$ws/$keyring"
-run_case "include! with a computed path" 1 "$ws" "include! with a computed path"
+mkdir -p "$ws/docs"
+printf "$OFF" >"$ws/docs/nested.txt"
+printf 'include ! { "../../../docs/nested.txt" }\n' >"$ws/crates/seclusor-keyring/src/outer.inc"
+printf '\nuse core::include as inc;\ninc!("outer.inc");\n' >>"$ws/$keyring"
+run_case "renamed include! of a nested include outside the roots" 1 "$ws" "docs/nested.txt"
+
+# Platform-specific code is compiled for its own target.
+ws="$(fresh_copy)"
+probe "" "$ws/$keyring"
+printf '\n#[cfg(windows)]\npub fn _windows_probe() { _old_probe() }\n' >>"$ws/$keyring"
+sed -i.bak 's/^pub fn _call_probe() { _old_probe() }$/pub fn _call_probe() {}/' "$ws/$keyring" && rm "$ws/$keyring.bak"
+targets="$WINDOWS"
+run_case "deprecated use compiled only for Windows" 1 "$ws" "($WINDOWS)"
+targets="$HOST"
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/docs"
+printf "$OFF" >"$ws/docs/windows.md"
+printf '\n#[cfg(windows)]\n#[path = "../../../docs/windows.md"]\nmod _windows;\n' >>"$ws/$keyring"
+targets="$WINDOWS"
+run_case "Windows-only #[path] module outside the roots" 1 "$ws" "docs/windows.md"
+targets="$HOST"
 
 ws="$(fresh_copy)"
 mkdir -p "$ws/crates/stray/src"
-printf '[package]\nname = "stray"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n' \
+printf '[ "package" ]\nname = "stray"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n' \
     >"$ws/crates/stray/Cargo.toml"
 printf '#[deprecated]\npub fn old() {}\n#[allow(deprecated)]\npub fn call() { old() }\n' \
     >"$ws/crates/stray/src/lib.rs"
@@ -228,9 +277,9 @@ printf '\n// see x25519 in classic.rs\n' >>"$ws/$keyring"
 run_case "classic identifier in a comment (fail closed)" 1 "$ws" "$IDENT"
 
 ws="$(fresh_copy)"
-printf '\n[profile.dev.package.seclusor-keyring]\nrustflags = ["--cap-lints", "allow"]\n' \
+printf '\n[profile.dev.package."seclusor-keyring"]\n"rustflags" = ["--cap-lints", "allow"]\n' \
     >>"$ws/Cargo.toml"
-run_case "per-package rustflags in a manifest" 1 "$ws" "$MANIFEST"
+run_case "per-package rustflags in a manifest (quoted key)" 1 "$ws" "$MANIFEST"
 
 ws="$(fresh_copy)"
 rm "$ws/$classic"
@@ -240,14 +289,18 @@ ws="$(fresh_copy)"
 rm "$ws/Cargo.toml"
 run_case "workspace manifest missing" 2 "$ws" "cannot run"
 
-# The TypeScript native crate is its own workspace; one control covers it.
-ws="$(fresh_copy)"
-probe '#[allow(deprecated)]' "$ws/bindings/typescript/native/src/lib.rs"
-set +e
-python3 "$GUARD" --root "$ws" --target-dir "$target" >/dev/null 2>"$tmp/stderr"
-rc=$?
-set -e
-check_result "allowance in the TypeScript addon" 1 "$rc" "bindings/typescript/native/src/lib.rs"
+# The TypeScript native crate is its own workspace; one control covers it,
+# with the default targets (the use is compiled only for Windows).
+name="Windows-only allowance in the TypeScript addon (default targets)"
+if selected "$name"; then
+    ws="$(fresh_copy)"
+    probe $'#[cfg(windows)]\n#[allow(deprecated)]' "$ws/bindings/typescript/native/src/lib.rs"
+    set +e
+    python3 "$GUARD" --root "$ws" --target-dir "$target" >/dev/null 2>"$tmp/stderr"
+    rc=$?
+    set -e
+    check_result "$name" 1 "$rc" "bindings/typescript/native/src/lib.rs"
+fi
 
 if [ "$status" -ne 0 ]; then
     log "one or more negative controls FAILED"
