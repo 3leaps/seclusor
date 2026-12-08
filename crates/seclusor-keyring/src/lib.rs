@@ -28,16 +28,15 @@ pub const MAX_RECIPIENT_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_REPO_ROOT_SEARCH_DEPTH: usize = 32;
 
 /// Maximum size of a passphrase-protected identity file (before decryption).
-pub const MAX_PROTECTED_IDENTITY_FILE_BYTES: usize = 8192;
+///
+/// Also bounds the header scan that detects a protected file.
+pub const MAX_PROTECTED_IDENTITY_FILE_BYTES: usize = 32 * 1024;
 
 /// Maximum header bytes inspected for public-key metadata (no secret decrypt).
-pub const MAX_IDENTITY_PUBLIC_METADATA_BYTES: usize = 8192;
+pub const MAX_IDENTITY_PUBLIC_METADATA_BYTES: usize = MAX_PROTECTED_IDENTITY_FILE_BYTES;
 
 /// Marker for age-encrypted (passphrase-protected) identity files.
 const AGE_ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
-
-/// Leading bytes [`is_passphrase_protected_identity`] inspects for the marker.
-const PROTECTED_DETECTION_WINDOW: usize = 4096;
 
 /// Generated age identity material.
 #[derive(Clone, PartialEq, Eq)]
@@ -108,11 +107,17 @@ pub fn generate_identity_file_with_passphrase(
         inner.as_bytes(),
         passphrase,
     )?;
-
-    let mut file = create_new_identity_file(path)?;
-    file.write_all(&contents)?;
-    file.flush()?;
+    create_protected_identity_file(path, &contents)?;
     Ok(generated)
+}
+
+/// Create a new protected identity file, refusing bytes the loader would refuse.
+fn create_protected_identity_file(path: &Path, contents: &[u8]) -> Result<()> {
+    ensure_loadable_protected_layout(contents)?;
+    let mut file = create_new_identity_file(path)?;
+    file.write_all(contents)?;
+    file.flush()?;
+    Ok(())
 }
 
 /// Shared formatter for passphrase-protected identity files.
@@ -145,14 +150,113 @@ fn format_protected_identity_file(
 
 /// Check whether an identity file is passphrase-protected (age-encrypted).
 ///
-/// Reads up to 4 KiB to detect the `BEGIN AGE ENCRYPTED FILE` marker.
+/// The file is protected when its first line that is neither blank nor a `#`
+/// comment is the `BEGIN AGE ENCRYPTED FILE` marker, within the first
+/// [`MAX_PROTECTED_IDENTITY_FILE_BYTES`]. The scan reads one byte at a time and
+/// stops at the first byte of a non-marker body line, so no secret line of a
+/// plaintext file is buffered.
 pub fn is_passphrase_protected_identity(path: impl AsRef<Path>) -> Result<bool> {
-    let path = path.as_ref();
-    let mut file = File::open(path)?;
-    let mut buf = vec![0u8; PROTECTED_DETECTION_WINDOW];
-    let n = file.read(&mut buf)?;
-    let header = String::from_utf8_lossy(&buf[..n]);
-    Ok(header.contains(AGE_ARMOR_BEGIN))
+    let mut file = File::open(path.as_ref())?;
+    Ok(protected_armor_offset(&mut file)?.is_some())
+}
+
+/// Byte offset of the armor marker of a protected identity file, or `None`.
+///
+/// The single detection rule shared by the path loader, the in-memory
+/// classifier, decryption and the staged-file check: skip blank lines and `#`
+/// comment lines (leading spaces, tabs and `\r` ignored); the next line counts
+/// only if it is exactly the marker apart from surrounding whitespace. The scan
+/// covers at most [`MAX_PROTECTED_IDENTITY_FILE_BYTES`] and returns as soon as
+/// a body line's bytes diverge from the marker.
+fn protected_armor_offset<R: Read>(reader: &mut R) -> std::io::Result<Option<usize>> {
+    let mut input = CappedBytes {
+        reader,
+        consumed: 0,
+    };
+    loop {
+        let first = loop {
+            match input.next()? {
+                None => return Ok(None),
+                Some(b' ' | b'\t' | b'\r') => continue,
+                Some(byte) => break byte,
+            }
+        };
+        match first {
+            b'\n' => continue,
+            b'#' => loop {
+                match input.next()? {
+                    None => return Ok(None),
+                    Some(b'\n') => break,
+                    Some(_) => continue,
+                }
+            },
+            _ => {
+                let start = input.consumed - 1;
+                let marker = AGE_ARMOR_BEGIN.as_bytes();
+                if first != marker[0] {
+                    return Ok(None);
+                }
+                for &want in &marker[1..] {
+                    if input.next()? != Some(want) {
+                        return Ok(None);
+                    }
+                }
+                return loop {
+                    match input.next()? {
+                        None | Some(b'\n') => break Ok(Some(start)),
+                        Some(b' ' | b'\t' | b'\r') => continue,
+                        Some(_) => break Ok(None),
+                    }
+                };
+            }
+        }
+    }
+}
+
+/// Unbuffered single-byte reads, capped at [`MAX_PROTECTED_IDENTITY_FILE_BYTES`].
+struct CappedBytes<'a, R> {
+    reader: &'a mut R,
+    consumed: usize,
+}
+
+impl<R: Read> CappedBytes<'_, R> {
+    fn next(&mut self) -> std::io::Result<Option<u8>> {
+        if self.consumed >= MAX_PROTECTED_IDENTITY_FILE_BYTES {
+            return Ok(None);
+        }
+        let mut byte = [0u8; 1];
+        loop {
+            match self.reader.read(&mut byte) {
+                Ok(0) => return Ok(None),
+                Ok(_) => {
+                    self.consumed += 1;
+                    return Ok(Some(byte[0]));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// [`protected_armor_offset`] over bytes already in memory.
+fn protected_armor_offset_in(raw: &[u8]) -> Option<usize> {
+    let mut reader = raw;
+    protected_armor_offset(&mut reader).unwrap_or(None)
+}
+
+/// Refuse protected-file bytes that the loader would refuse before decryption.
+fn ensure_loadable_protected_layout(staged: &[u8]) -> Result<()> {
+    if staged.len() > MAX_PROTECTED_IDENTITY_FILE_BYTES {
+        return Err(KeyringError::StagedIdentityTooLarge {
+            actual: staged.len(),
+            max: MAX_PROTECTED_IDENTITY_FILE_BYTES,
+        });
+    }
+    if protected_armor_offset_in(staged).is_none() {
+        return Err(KeyringError::StagedIdentityVerificationFailed);
+    }
+    Ok(())
 }
 
 /// Load identities from a passphrase-protected identity file.
@@ -201,9 +305,8 @@ fn decrypt_protected_identity_bytes(
         std::str::from_utf8(raw_bytes).map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
 
     // Extract the age-armored block (skip comment header lines)
-    let armor_start = raw
-        .find(AGE_ARMOR_BEGIN)
-        .ok_or(KeyringError::ProtectedIdentityDecryptFailed)?;
+    let armor_start =
+        protected_armor_offset_in(raw_bytes).ok_or(KeyringError::ProtectedIdentityDecryptFailed)?;
     let armored = &raw[armor_start..];
 
     // Fixed-size zeroizing buffer: the plaintext is always shorter than the
@@ -271,12 +374,9 @@ impl IdentityFileProtection {
 
 /// Classify in-memory identity file bytes as plaintext or passphrase-protected.
 ///
-/// Uses the same marker as [`is_passphrase_protected_identity`].
+/// Uses the same detection rule as [`is_passphrase_protected_identity`].
 pub fn identity_file_protection(raw: &[u8]) -> IdentityFileProtection {
-    if raw
-        .windows(AGE_ARMOR_BEGIN.len())
-        .any(|window| window == AGE_ARMOR_BEGIN.as_bytes())
-    {
+    if protected_armor_offset_in(raw).is_some() {
         IdentityFileProtection::Protected
     } else {
         IdentityFileProtection::Plaintext
@@ -407,21 +507,10 @@ pub fn prepare_identity_passphrase_change(
     let staged = format_protected_identity_file(&recipients, inner.as_bytes(), new)?;
     drop(inner);
 
-    // Self-lockout verification through the loader's own decrypt + parse path.
-    // Any failure here means the staged bytes must not be committed.
-    if staged.len() > MAX_PROTECTED_IDENTITY_FILE_BYTES {
-        return Err(KeyringError::StagedIdentityTooLarge {
-            actual: staged.len(),
-            max: MAX_PROTECTED_IDENTITY_FILE_BYTES,
-        });
-    }
-    // The auto-loader only recognizes a protected file by the armor marker in
-    // its leading window; a staged file outside that window would load as
-    // (broken) plaintext.
-    let window = &staged[..staged.len().min(PROTECTED_DETECTION_WINDOW)];
-    if identity_file_protection(window) != IdentityFileProtection::Protected {
-        return Err(KeyringError::StagedIdentityVerificationFailed);
-    }
+    // Self-lockout verification through the loader's own detection, decrypt
+    // and parse path. Any failure here means the staged bytes must not be
+    // committed.
+    ensure_loadable_protected_layout(&staged)?;
     let verified_inner = decrypt_protected_identity_bytes(&staged, new)
         .map_err(|_| KeyringError::StagedIdentityVerificationFailed)?;
     let verified = derive_identity_recipients(&verified_inner)
@@ -452,10 +541,9 @@ fn derive_identity_recipients(text: &str) -> Result<Vec<String>> {
 
 /// The comment header that precedes the armor block of a protected file.
 fn protected_outer_header(raw: &[u8]) -> Result<&str> {
+    let armor_start =
+        protected_armor_offset_in(raw).ok_or(KeyringError::ProtectedIdentityDecryptFailed)?;
     let raw = std::str::from_utf8(raw).map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
-    let armor_start = raw
-        .find(AGE_ARMOR_BEGIN)
-        .ok_or(KeyringError::ProtectedIdentityDecryptFailed)?;
     Ok(&raw[..armor_start])
 }
 
@@ -2630,5 +2718,269 @@ mod tests {
         assert!(!debug.contains("new-pass-lima"));
         assert!(!debug.contains("BEGIN AGE"));
         assert!(debug.contains(&identity.to_public().to_string()));
+    }
+
+    // ---- protected identity detection and size cap ----
+
+    fn write_private_file(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("set perms");
+        }
+    }
+
+    /// Insert comment lines before the armor marker so the file is `total` bytes.
+    fn pad_protected_header(file: &[u8], total: usize) -> Vec<u8> {
+        let at = protected_armor_offset_in(file).expect("armor marker");
+        let mut need = total - file.len();
+        let mut pad = Vec::with_capacity(need);
+        while need > 0 {
+            let line = need.min(1000);
+            if line == 1 {
+                pad.push(b'\n');
+            } else {
+                pad.push(b'#');
+                pad.extend(std::iter::repeat_n(b'x', line - 2));
+                pad.push(b'\n');
+            }
+            need -= line;
+        }
+        let mut out = file[..at].to_vec();
+        out.extend_from_slice(&pad);
+        out.extend_from_slice(&file[at..]);
+        assert_eq!(out.len(), total);
+        out
+    }
+
+    #[test]
+    fn protected_detection_rule_is_shared_by_path_and_memory() {
+        let marker = AGE_ARMOR_BEGIN;
+        let comment_line = |len: usize| format!("#{}\n", "c".repeat(len - 2));
+        let fill = |len: usize| {
+            let mut out = String::new();
+            let mut left = len;
+            while left > 0 {
+                let line = left.min(500);
+                out.push_str(&if line == 1 {
+                    "\n".to_string()
+                } else {
+                    comment_line(line)
+                });
+                left -= line;
+            }
+            out
+        };
+        let cap = MAX_PROTECTED_IDENTITY_FILE_BYTES;
+        let cases: Vec<(&str, String, bool)> = vec![
+            ("marker first", format!("{marker}\nAAAA\n"), true),
+            (
+                "comments, blank and indented lines",
+                format!("# a\n\n  # b\n\t\n{marker}\nAAAA\n"),
+                true,
+            ),
+            (
+                "crlf line endings",
+                format!("# a\r\n{marker}\r\nAAAA\r\n"),
+                true,
+            ),
+            ("trailing spaces", format!("{marker}  \nAAAA\n"), true),
+            ("marker at eof", marker.to_string(), true),
+            (
+                "marker inside a comment",
+                format!("# {marker}\nAGE-SECRET-KEY-1QQQQ\n"),
+                false,
+            ),
+            (
+                "marker after a body line",
+                format!("AGE-SECRET-KEY-1QQQQ\n{marker}\n"),
+                false,
+            ),
+            ("marker with suffix", format!("{marker}x\n"), false),
+            ("truncated marker", format!("{}\n", &marker[..20]), false),
+            ("empty", String::new(), false),
+            (
+                "marker ends at the scan cap",
+                format!("{}{marker}\n", fill(cap - marker.len())),
+                true,
+            ),
+            (
+                "marker crosses the scan cap",
+                format!("{}{marker}\n", fill(cap - marker.len() + 1)),
+                false,
+            ),
+        ];
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (index, (name, bytes, protected)) in cases.iter().enumerate() {
+            let expected = if *protected {
+                IdentityFileProtection::Protected
+            } else {
+                IdentityFileProtection::Plaintext
+            };
+            assert_eq!(
+                identity_file_protection(bytes.as_bytes()),
+                expected,
+                "in-memory: {name}"
+            );
+            let path = dir.path().join(format!("case-{index}.txt"));
+            fs::write(&path, bytes).expect("write case");
+            assert_eq!(
+                is_passphrase_protected_identity(&path).expect("detect"),
+                *protected,
+                "path: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_detection_stops_at_first_body_byte() {
+        const DATA: &[u8] = b"# public key: age1example\n\nAGE-SECRET-KEY-1QQQQQQQQ\n";
+        let first_body = DATA.iter().position(|b| *b == b'A').expect("body");
+        let mut reader = BoundedProbeRead {
+            data: DATA,
+            pos: 0,
+            max_allowed: first_body + 1,
+        };
+        assert_eq!(protected_armor_offset(&mut reader).expect("scan"), None);
+    }
+
+    #[test]
+    fn protected_file_with_two_hybrid_identities_round_trips() {
+        let first = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let second = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let expected = vec![
+            first.to_public().to_string(),
+            second.to_public().to_string(),
+        ];
+        let text = plaintext_identity_text(&[&first, &second]);
+
+        // Protect a plaintext file through the passphrase-change path.
+        let prepared = prepare_identity_passphrase_change(
+            text.as_bytes(),
+            &change_path(),
+            None,
+            &SecretString::from("hybrid-pass-one"),
+        )
+        .expect("protect two hybrid identities");
+        assert_eq!(prepared.recipients, expected);
+        let staged = prepared.staged().as_bytes().to_vec();
+        let marker_end =
+            protected_armor_offset_in(&staged).expect("marker") + AGE_ARMOR_BEGIN.len();
+        assert!(marker_end > 4096, "marker ends at {marker_end}");
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("hybrid-protected.txt");
+        write_private_file(&path, &staged);
+        assert!(is_passphrase_protected_identity(&path).expect("detect"));
+        let loaded = load_identity_file_auto(&path, Some(&SecretString::from("hybrid-pass-one")))
+            .expect("load");
+        let loaded: Vec<String> = loaded.iter().map(|id| id.to_public().to_string()).collect();
+        assert_eq!(loaded, expected);
+        assert_eq!(
+            read_identity_file_public_key(&path).expect("metadata"),
+            Some(expected[0].clone())
+        );
+
+        // Protected to protected under a new passphrase.
+        let changed = prepare_identity_passphrase_change(
+            &staged,
+            &change_path(),
+            Some(&SecretString::from("hybrid-pass-one")),
+            &SecretString::from("hybrid-pass-two"),
+        )
+        .expect("change passphrase");
+        assert_eq!(changed.recipients, expected);
+        write_private_file(&path, changed.staged().as_bytes());
+        let reloaded =
+            load_identity_file_with_passphrase(&path, &SecretString::from("hybrid-pass-two"))
+                .expect("reload");
+        assert_eq!(reloaded.len(), 2);
+    }
+
+    #[test]
+    fn protected_file_cap_is_enforced_at_its_boundary_before_key_derivation() {
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let base = protected_identity_bytes(&[&identity], "boundary-pass");
+        let passphrase = SecretString::from("boundary-pass");
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let at_cap = dir.path().join("at-cap.txt");
+        write_private_file(
+            &at_cap,
+            &pad_protected_header(&base, MAX_PROTECTED_IDENTITY_FILE_BYTES),
+        );
+        let loaded = load_identity_file_auto(&at_cap, Some(&passphrase)).expect("load at cap");
+        assert_eq!(loaded.len(), 1);
+
+        // One byte over, with a work factor that would be refused if parsed:
+        // the size refusal must come first.
+        let excessive = with_protected_work_factor(std::str::from_utf8(&base).unwrap(), 23);
+        let over = dir.path().join("over-cap.txt");
+        write_private_file(
+            &over,
+            &pad_protected_header(excessive.as_bytes(), MAX_PROTECTED_IDENTITY_FILE_BYTES + 1),
+        );
+        let err = match load_identity_file_auto(&over, Some(&passphrase)) {
+            Ok(_) => panic!("must refuse a file over the cap"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                KeyringError::ProtectedIdentityFileTooLarge { actual, max }
+                    if actual == MAX_PROTECTED_IDENTITY_FILE_BYTES as u64 + 1
+                        && max == MAX_PROTECTED_IDENTITY_FILE_BYTES
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn staged_protected_layout_matches_the_loader() {
+        let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let base = protected_identity_bytes(&[&identity], "layout-pass");
+        ensure_loadable_protected_layout(&base).expect("generated layout is loadable");
+        ensure_loadable_protected_layout(&pad_protected_header(
+            &base,
+            MAX_PROTECTED_IDENTITY_FILE_BYTES,
+        ))
+        .expect("at cap");
+        assert!(matches!(
+            ensure_loadable_protected_layout(&pad_protected_header(
+                &base,
+                MAX_PROTECTED_IDENTITY_FILE_BYTES + 1
+            )),
+            Err(KeyringError::StagedIdentityTooLarge { .. })
+        ));
+        let mut hidden = b"body line\n".to_vec();
+        hidden.extend_from_slice(&base);
+        assert!(matches!(
+            ensure_loadable_protected_layout(&hidden),
+            Err(KeyringError::StagedIdentityVerificationFailed)
+        ));
+
+        // Generation writes through the same check and creates nothing on refusal.
+        let _guard = cwd_lock().lock().expect("lock cwd");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let over = dir.path().join("over.txt");
+        assert!(matches!(
+            create_protected_identity_file(
+                &over,
+                &pad_protected_header(&base, MAX_PROTECTED_IDENTITY_FILE_BYTES + 1)
+            ),
+            Err(KeyringError::StagedIdentityTooLarge { .. })
+        ));
+        assert!(!over.exists());
+        let undetectable = dir.path().join("undetectable.txt");
+        assert!(matches!(
+            create_protected_identity_file(&undetectable, &hidden),
+            Err(KeyringError::StagedIdentityVerificationFailed)
+        ));
+        assert!(!undetectable.exists());
+        let good = dir.path().join("good.txt");
+        create_protected_identity_file(&good, &base).expect("create");
+        assert_eq!(fs::read(&good).expect("read"), base);
     }
 }
