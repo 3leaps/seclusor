@@ -343,8 +343,9 @@ def dep_info_sources(path, workspace_dir):
     """Source files listed in a rustc dep-info file."""
     sources = set()
     for line in read_bytes(path).decode("utf-8", "surrogateescape").splitlines():
-        # Each input appears on its own `path:` line.
-        if not line.endswith(":") or line.startswith("#"):
+        # Each input appears on its own `path:` line. rustc's comments start
+        # with "# "; a space in a path is escaped, so no path line does.
+        if not line.endswith(":") or line.startswith("# "):
             continue
         name = line[:-1].replace("\\ ", " ")
         full = name if os.path.isabs(name) else os.path.join(workspace_dir, name)
@@ -478,7 +479,8 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
                     f"{built}: compiled path package was not cleaned ({label})"
                 )
             if target is None and not all(
-                within(os.path.realpath(f), host_dir)
+                within(os.path.abspath(f), host_dir)
+                and within(os.path.realpath(f), os.path.realpath(host_dir))
                 for f in message.get("filenames") or []
             ):
                 raise CannotRun(

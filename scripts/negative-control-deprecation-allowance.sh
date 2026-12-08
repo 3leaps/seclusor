@@ -301,6 +301,16 @@ printf 'include ! { "../../../docs/nested.txt" }\n' >"$ws/crates/seclusor-keyrin
 printf '\nuse core::include as inc;\ninc!("outer.inc");\n' >>"$ws/$keyring"
 run_case "renamed include! of a nested include outside the roots" 1 "$ws" "docs/nested.txt"
 
+# A source whose path, relative to its workspace, starts with "#": the root
+# manifest becomes a package whose library includes such a file.
+ws="$(fresh_copy)"
+printf "$OFF" >"$ws/#nested.inc"
+printf 'include!("#nested.inc");\n' >"$ws/root_probe.rs"
+printf '\n[package]\nname = "root-probe"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n[lib]\npath = "root_probe.rs"\n' \
+    >>"$ws/Cargo.toml"
+relock "$ws"
+run_case "source path starting with # read by a root package" 1 "$ws" "#nested.inc"
+
 # Host units: build scripts and proc-macro crates.
 ws="$(fresh_copy)"
 printf '#[deprecated]\nfn _old_probe() {}\n#[allow(deprecated)]\nfn main() { _old_probe() }\n' \
@@ -330,6 +340,19 @@ if selected "$name"; then
     printf "$BUILD_PROBE" >"$ws/crates/seclusor-keyring/build.rs"
     printf '[build]\ntarget = "%s"\n' "$HOST" | outer_config
     run_case "$name" 2 "$ws" "host pass compiled for another target"
+    clear_outer_config
+fi
+
+name="build.target with the triple directory linked to the host directory"
+if selected "$name"; then
+    ws="$(fresh_copy)"
+    printf "$BUILD_PROBE" >"$ws/crates/seclusor-keyring/build.rs"
+    printf '[build]\ntarget = "%s"\n' "$HOST" | outer_config
+    mkdir -p "$target/debug"
+    rm -rf "${target:?}/$HOST"
+    ln -s debug "$target/$HOST"
+    run_case "$name" 2 "$ws" "host pass compiled for another target"
+    rm "$target/$HOST"
     clear_outer_config
 fi
 
