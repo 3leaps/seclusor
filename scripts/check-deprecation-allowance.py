@@ -27,7 +27,8 @@ could change the compiler or its flags. They read the files a commit can carry
 - no cargo configuration file may exist inside the repository;
 - a rust-toolchain file may set only `channel`, `components`, `targets` and
   `profile`;
-- every package manifest in the repository must be compiled by the check.
+- every package manifest in the repository must be compiled by the check;
+- the repository holds no symbolic links.
 
 Exit 0 when confined, 1 on a violation, 2 when the check cannot run.
 """
@@ -99,11 +100,12 @@ def within(path, base):
 
 
 def repository_files(root, target_dir):
-    """Real paths of the files a commit can carry.
+    """The files a commit can carry: (real paths of regular files, symbolic links).
 
     In a git work tree: tracked files plus untracked files that are not
     ignored. Elsewhere (a scratch copy): every file except VCS data and the
-    check's own build output.
+    check's own build output. Symbolic links are returned separately (as
+    paths relative to the root) and are not followed.
     """
     proc = subprocess.run(
         ["git", "-C", root, "rev-parse", "--show-toplevel"],
@@ -135,19 +137,27 @@ def repository_files(root, target_dir):
         names = [
             n for n in listed.stdout.decode("utf-8", "surrogateescape").split("\0") if n
         ]
-        paths = (os.path.join(root, n) for n in names)
-        return sorted({os.path.realpath(p) for p in paths if os.path.isfile(p)})
+        links = sorted(n for n in names if os.path.islink(os.path.join(root, n)))
+        paths = (os.path.join(root, n) for n in names if n not in links)
+        return sorted({os.path.realpath(p) for p in paths if os.path.isfile(p)}), links
     found = set()
+    links = []
     for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            if os.path.islink(os.path.join(dirpath, name)):
+                links.append(os.path.relpath(os.path.join(dirpath, name), root))
         dirnames[:] = [
             d
             for d in dirnames
             if d != ".git"
+            and not os.path.islink(os.path.join(dirpath, d))
             and not within(os.path.realpath(os.path.join(dirpath, d)), target_dir)
         ]
         for name in filenames:
-            found.add(os.path.realpath(os.path.join(dirpath, name)))
-    return sorted(found)
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                found.add(os.path.realpath(path))
+    return sorted(found), sorted(links)
 
 
 def parse_toml(path, root, violations):
@@ -448,8 +458,11 @@ def main():
     try:
         if not os.path.isfile(permitted):
             raise CannotRun(f"missing {PERMITTED_FILE}")
-        files = repository_files(root, target_dir)
+        files, links = repository_files(root, target_dir)
         violations, packages = structural_violations(root, files)
+        # A link could give a checked name (a manifest, toolchain file or
+        # .cargo directory) to content stored under another name.
+        violations.extend(f"{link}: symbolic link in the repository" for link in links)
         # Token rule on the repository files now, so a violation found there
         # decides the result even when the compiler cannot run.
         violations.extend(token_violations(root, files, (), permitted))

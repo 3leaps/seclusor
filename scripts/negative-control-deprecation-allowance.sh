@@ -198,6 +198,19 @@ printf '/tmp/not-a-toolchain\n' >"$ws/rust-toolchain"
 run_case "legacy rust-toolchain naming a path" 1 "$ws" "neither TOML nor a bare channel name"
 
 ws="$(fresh_copy)"
+mkdir -p "$ws/review-alias"
+printf '[toolchain]\npath = "/tmp/not-a-toolchain"\n' >"$ws/review-alias/toolchain-data"
+rm "$ws/rust-toolchain.toml"
+ln -s review-alias/toolchain-data "$ws/rust-toolchain.toml"
+run_case "rust-toolchain.toml as a symbolic link" 1 "$ws" "rust-toolchain.toml: symbolic link"
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/review-alias"
+printf '[build]\njobs = 1\n' >"$ws/review-alias/config.toml"
+ln -s ../../review-alias "$ws/crates/seclusor-keyring/.cargo"
+run_case ".cargo directory as a symbolic link" 1 "$ws" "seclusor-keyring/.cargo: symbolic link"
+
+ws="$(fresh_copy)"
 probe "" "$ws/$keyring"
 run_case "RUSTFLAGS --cap-lints in the environment" 1 "$ws" "$COMPILER" \
     RUSTFLAGS="--cap-lints allow" CARGO_ENCODED_RUSTFLAGS="--cap-lints$(printf '\037')allow"
