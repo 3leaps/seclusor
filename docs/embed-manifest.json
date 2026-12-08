@@ -76,7 +76,7 @@
     },
     "decisions": {
       "title": "Architecture Decisions",
-      "description": "Selected ADR and SDR records",
+      "description": "Selected ADR and SecDR records",
       "tags": [
         "architecture",
         "decisions",
@@ -88,7 +88,7 @@
         "decisions/ADR-0003-*.md",
         "decisions/ADR-0006-*.md",
         "decisions/ADR-0013-*.md",
-        "decisions/SDR-0002-*.md"
+        "decisions/SecDR-0002-*.md"
       ]
     },
     "appnotes": {

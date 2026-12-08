@@ -18,7 +18,7 @@ tags:
   - security
 extends: https://schemas.3leaps.dev/roles/infoarch.yaml
 context: |
-  Use this role for documentation, schema design, ADR/SDR writing, and standards development.
+  Use this role for documentation, schema design, ADR/SecDR writing, and standards development.
 
   Special focus on security-sensitive projects like seclusor — clear communication of risks,
   security model, responsible disclosure, and usage guidance is critical.
@@ -30,7 +30,7 @@ context: |
 scope:
   - Documentation authoring and maintenance (guides, app notes, security.md, README)
   - Schema design and governance
-  - ADR, SDR, and decision record writing
+  - ADR, SecDR, and decision record writing
   - Security documentation and responsible disclosure clarity
   - Information architecture and user-centric organization
   - Cross-reference and link maintenance

@@ -9,7 +9,7 @@ Date: 2026-11-13
 around `age` encryption ([ADR-0002](ADR-0002-age-as-default-encryption-backend.md)),
 `bundle` and `inline` ciphertext codecs ([ADR-0003](ADR-0003-storage-codecs-bundle-and-inline.md)),
 Ed25519 signing ([ADR-0011](ADR-0011-ed25519-signing-in-seclusor-crypto.md)), and
-strict secret input-channel hygiene ([SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md)).
+strict secret input-channel hygiene ([SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md)).
 
 Two architectural questions arise as automated agents, developer tooling, and
 operator interfaces integrate with `seclusor`:
@@ -23,7 +23,7 @@ operator interfaces integrate with `seclusor`:
    windows, persistent session transcripts, telemetry/logging pipelines, IPC
    peers, and browser/WebView heaps.
 2. **Deferred standalone server mode:** Early carry-forward records
-   ([SDR-0001](SDR-0001-server-unseal-and-key-management.md),
+   ([SecDR-0001](SecDR-0001-server-unseal-and-key-management.md),
    [ADR-0004](ADR-0004-sqlite-driver-and-replication.md),
    [ADR-0005](ADR-0005-api-contract-schema-first.md), and
    [ADR-0006](ADR-0006-dry-core-cli-server-and-stdout-purity.md)) left open a
@@ -57,7 +57,7 @@ Direct local CLI commands invoked by an operator or subprocess (`secrets get
 library decryption APIs remain outside this control-plane/MCP prohibition and
 continue to be governed by
 [ADR-0006](ADR-0006-dry-core-cli-server-and-stdout-purity.md) and
-[SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md).
+[SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md).
 
 Control-plane and MCP surfaces are strictly restricted to **value-free metadata,
 policy, and verification operations**, including:
@@ -88,7 +88,7 @@ scoped local execution (`secrets run`).
   [ADR-0006](ADR-0006-dry-core-cli-server-and-stdout-purity.md) are retired;
   the DRY core principle and CLI stdout-purity contract continue to govern
   library crates, CLI commands, and language bindings/twins.
-- [SDR-0001](SDR-0001-server-unseal-and-key-management.md) standalone server
+- [SecDR-0001](SecDR-0001-server-unseal-and-key-management.md) standalone server
   mode is retired. Its key-custody, non-repository identity storage, and
   re-encryption rotation rules remain normative for external runtime services
   that embed `seclusor` as an in-process library for cold-start unseal or
@@ -96,7 +96,7 @@ scoped local execution (`secrets run`).
 
 ### 3) Secret input isolation across control-plane, MCP, and UI adapters
 
-Extending [SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md),
+Extending [SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md),
 control-plane requests, MCP tool arguments, and browser/WebView DOM inputs
 **MUST NOT** carry passphrases, private identities, hardware PINs, or plaintext
 secret values.
@@ -157,7 +157,7 @@ event streams:
 - External services that require online secret brokering or leased credentials
   integrate with `seclusor` via its library APIs rather than shelling out to a
   daemon mode.
-- Decision index (`docs/decisions/README.md`), `SDR-0001`, `ADR-0004`,
+- Decision index (`docs/decisions/README.md`), `SecDR-0001`, `ADR-0004`,
   `ADR-0005`, and `ADR-0006` are updated to reflect the retirement of
   standalone server mode.
 
@@ -167,5 +167,5 @@ event streams:
 - [ADR-0004](ADR-0004-sqlite-driver-and-replication.md)
 - [ADR-0005](ADR-0005-api-contract-schema-first.md)
 - [ADR-0006](ADR-0006-dry-core-cli-server-and-stdout-purity.md)
-- [SDR-0001](SDR-0001-server-unseal-and-key-management.md)
-- [SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md)
+- [SecDR-0001](SecDR-0001-server-unseal-and-key-management.md)
+- [SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md)

@@ -1,4 +1,4 @@
-# SDR-0002: Secret Input Channels and CLI Argument Policy
+# SecDR-0002: Secret Input Channels and CLI Argument Policy
 
 Status: Accepted  
 Date: 2026-03-02
@@ -26,7 +26,7 @@ We need an explicit policy that distinguishes:
 1. what seclusor must refuse by design
 2. what seclusor may consume but should treat as operator-managed risk
 
-Scope note: this SDR governs unseal/key material channels (private identities
+Scope note: this SecDR governs unseal/key material channels (private identities
 and passphrases). General secret entry UX (for example `secrets set`) is
 separate and should be finalized with ADR-0010 (planned).
 
@@ -75,7 +75,7 @@ transport model. Transport adapters must not reintroduce forbidden CLI/env
 convenience channels for unseal/key material.
 
 Library and FFI in-memory inputs remain caller-risk channels, but adapters built
-on top of them must still enforce this SDR's CLI/env constraints.
+on top of them must still enforce this SecDR's CLI/env constraints.
 
 ## Rationale
 
@@ -99,4 +99,4 @@ on top of them must still enforce this SDR's CLI/env constraints.
 
 - [ADR-0006](ADR-0006-dry-core-cli-server-and-stdout-purity.md)
 - [ADR-0002](ADR-0002-age-as-default-encryption-backend.md)
-- [SDR-0001](SDR-0001-server-unseal-and-key-management.md)
+- [SecDR-0001](SecDR-0001-server-unseal-and-key-management.md)

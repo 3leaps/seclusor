@@ -10,14 +10,14 @@ all-features = true
 db-path = "target/advisory-dbs"
 db-urls = ["https://github.com/RustSec/advisory-db"]
 # Accepted build-time-only proc-macro unmaintained residual via age -> i18n-embed*:
-# - RUSTSEC-2026-0374 (basic-toml): docs/decisions/SDR-0004-rustsec-2026-0374-advisory-acceptance.md
+# - RUSTSEC-2026-0374 (basic-toml): docs/decisions/SecDR-0004-rustsec-2026-0374-advisory-acceptance.md
 # Revisit at the next age upgrade or by 2027-02-13.
-# SDR-0003 (RUSTSEC-2026-0173) and SDR-0005 (RUSTSEC-2026-0620) are closed: age 0.13
+# SecDR-0003 (RUSTSEC-2026-0173) and SecDR-0005 (RUSTSEC-2026-0620) are closed: age 0.13
 # no longer resolves proc-macro-error2 or curve25519-dalek below 5.1.0.
 # CI runs matching ID-pinned `cargo audit --deny warnings --ignore ...` on both
 # locks alongside `cargo deny check advisories`.
 ignore = [
-  { id = "RUSTSEC-2026-0374", reason = "accepted per SDR-0004: unmaintained compile-time-only transitive (age → i18n-embed* → i18n-config → basic-toml); still resolved by age 0.13; revisit at the next age upgrade or by 2027-02-13" },
+  { id = "RUSTSEC-2026-0374", reason = "accepted per SecDR-0004: unmaintained compile-time-only transitive (age → i18n-embed* → i18n-config → basic-toml); still resolved by age 0.13; revisit at the next age upgrade or by 2027-02-13" },
 ]
 
 [licenses]

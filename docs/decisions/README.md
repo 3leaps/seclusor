@@ -1,6 +1,6 @@
 # Decision Records
 
-This directory holds ADRs/SDRs/DDRs for the Rust rewrite.
+This directory holds ADRs/SecDRs/DDRs for the Rust rewrite.
 
 ## Accepted ADRs
 
@@ -14,13 +14,16 @@ This directory holds ADRs/SDRs/DDRs for the Rust rewrite.
 - `ADR-0012-recipients-metadata-schema-v1-1-0.md`
 - `ADR-0013-value-free-control-plane-and-mcp-boundary.md`
 
-## Accepted SDRs
+## Accepted SecDRs
 
-- `SDR-0001-server-unseal-and-key-management.md` (standalone server mode retired per ADR-0013; key-custody and rotation posture retained)
-- `SDR-0002-secret-input-channels-and-cli-arg-policy.md`
-- `SDR-0003-rustsec-2026-0173-advisory-acceptance.md` (EPR-0001 §3 record of decision; `proc-macro-error2` build-time residual; closed 2026-12-07 by `age 0.13`)
-- `SDR-0004-rustsec-2026-0374-advisory-acceptance.md` (EPR-0001 §3 record of decision; `basic-toml` build-time residual)
-- `SDR-0005-rustsec-2026-0620-advisory-acceptance.md` (EPR-0001 §3 record of decision; `curve25519-dalek 4.1.3` AVX-512 residual on the age X25519 path; closed 2026-12-07 by `age 0.13`)
+SecDR-0001 to SecDR-0005 were filed as SDR-0001 to SDR-0005; release notes
+up to v0.2.3 use the earlier names.
+
+- `SecDR-0001-server-unseal-and-key-management.md` (standalone server mode retired per ADR-0013; key-custody and rotation posture retained)
+- `SecDR-0002-secret-input-channels-and-cli-arg-policy.md`
+- `SecDR-0003-rustsec-2026-0173-advisory-acceptance.md` (EPR-0001 §3 record of decision; `proc-macro-error2` build-time residual; closed 2026-12-07 by `age 0.13`)
+- `SecDR-0004-rustsec-2026-0374-advisory-acceptance.md` (EPR-0001 §3 record of decision; `basic-toml` build-time residual)
+- `SecDR-0005-rustsec-2026-0620-advisory-acceptance.md` (EPR-0001 §3 record of decision; `curve25519-dalek 4.1.3` AVX-512 residual on the age X25519 path; closed 2026-12-07 by `age 0.13`)
 - `SecDR-0006-scrypt-work-factors.md` (fixed scrypt write factor and accepted maximum for passphrase encryption)
 
 ## Accepted DDRs

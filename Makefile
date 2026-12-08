@@ -533,11 +533,11 @@ audit: ## Run cargo-audit security scan
 	@echo "[ok] cargo-audit passed"
 
 # Advisory backstop for the accepted build-time proc-macro exception (RUSTSEC-2026-0374
-# per SDR-0004). Deliberately kept OUT of `make ci`
+# per SecDR-0004). Deliberately kept OUT of `make ci`
 # (which stays offline-safe) because advisory checks fetch the RustSec DB over the
 # network. CI enforces this as a dedicated step so a new, unacknowledged advisory cannot
 # hide behind the ID-pinned ignores. cargo-audit does not read deny.toml, so the --ignore
-# IDs below MUST match deny.toml; drop each per its SDR removal condition. Both
+# IDs below MUST match deny.toml; drop each per its SecDR removal condition. Both
 # committed locks are scanned. parity-check is a prerequisite so the full-identity
 # manifest pins the crypto graph the audit scans.
 ci-security: parity-check ## Run advisory + audit gates (network required; enforced in CI)

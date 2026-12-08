@@ -165,7 +165,7 @@ Role definitions live in [`config/agentic/roles/`](config/agentic/roles/) — so
 | `qa`           | [in-repo](config/agentic/roles/qa.yaml)           | Testing, cross-platform, parity           |
 | `releng`       | [in-repo](config/agentic/roles/releng.yaml)       | Releases, versioning, platform matrix     |
 | `cicd`         | [in-repo](config/agentic/roles/cicd.yaml)         | Pipelines, build matrix, automation       |
-| `infoarch`     | [in-repo](config/agentic/roles/infoarch.yaml)     | Docs, schemas, ADRs/SDRs/DDRs             |
+| `infoarch`     | [in-repo](config/agentic/roles/infoarch.yaml)     | Docs, schemas, ADRs/SecDRs/DDRs           |
 
 ### Role Selection
 
@@ -263,7 +263,7 @@ Changes must consider all supported platforms:
 | `crates/seclusor/`           | CLI binary (thin adapter)                    |
 | `bindings/go/seclusor/`      | Go CGo wrapper                               |
 | `bindings/typescript/`       | TypeScript NAPI-RS native addon              |
-| `docs/decisions/`            | ADRs, SDRs, DDRs                             |
+| `docs/decisions/`            | ADRs, SecDRs, DDRs                           |
 | `.plans/`                    | Session planning (gitignored, NEVER commit)  |
 | `deny.toml`                  | License and security policy                  |
 
@@ -272,7 +272,7 @@ Changes must consider all supported platforms:
 - **Online**: https://crucible.3leaps.dev/
 - **FulmenHQ patterns**: https://github.com/fulmenhq/crucible
 - **Sibling repos**: [ipcprims](https://github.com/3leaps/ipcprims), [sysprims](https://github.com/3leaps/sysprims)
-- **Local decisions**: `docs/decisions/` (ADR, DDR, SDR)
+- **Local decisions**: `docs/decisions/` (ADR, DDR, SecDR)
 
 ## Contact
 

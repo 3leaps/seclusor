@@ -38,7 +38,7 @@ CLI output must support automation:
   output.
 - `--format json` outputs JSON to stdout and nothing else.
 - Secret-bearing CLI argument policy is defined in
-  [SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md).
+  [SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md).
 - Stdout purity must be verified by integration tests that assert, in default
   (non-verbose) mode, stderr is empty on successful commands and stdout
   contains no diagnostics.
@@ -75,7 +75,7 @@ infrastructure; standalone server mode was later retired in
 - Transport layers must avoid stdout writes outside the data payload.
 - Error messages surfaced across FFI and CLI must be safe (no plaintext secrets).
 - Transport adapters must not introduce secret-bearing CLI argument paths that
-  violate [SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md).
+  violate [SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md).
 - Stdout purity must have integration test coverage before v0.1.0 release.
 - Context path logging implementation requires `tracing` dependency wired
   through all library crates (v0.1.1).

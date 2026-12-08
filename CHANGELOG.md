@@ -95,14 +95,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   for `RUSTSEC-2026-0620` (AVX-512 backend scalar multiplication), and
   `pin-project-lite` from yanked `0.2.17` to `0.2.19`, in the root and
   TypeScript native lockfiles. `RUSTSEC-2026-0620` is accepted for the
-  `curve25519-dalek 4.1.3` instance used by `age` for X25519 under `SDR-0005`.
+  `curve25519-dalek 4.1.3` instance used by `age` for X25519 under `SecDR-0005`.
 - Update `age` and `age-core` from `0.11` to `0.13.0` (classic X25519 and scrypt
   only; no file-format change; see the key-case entry under Changed). `age`
   now resolves
   `curve25519-dalek 5.1.0` for X25519, so the `RUSTSEC-2026-0620` acceptance
-  (`SDR-0005`) is closed, and no longer pulls `proc-macro-error2`, so the
-  `RUSTSEC-2026-0173` acceptance (`SDR-0003`) is closed. `RUSTSEC-2026-0374`
-  (`basic-toml`, build-time only) remains accepted under `SDR-0004`.
+  (`SecDR-0005`) is closed, and no longer pulls `proc-macro-error2`, so the
+  `RUSTSEC-2026-0173` acceptance (`SecDR-0003`) is closed. `RUSTSEC-2026-0374`
+  (`basic-toml`, build-time only) remains accepted under `SecDR-0004`.
 - Update `serde_json` from `1.0.151` to `1.0.157` for `RUSTSEC-2026-0649`
   (`RawValue` deserialization from a map skips JSON validation) and
   `RUSTSEC-2026-0650` (stack overflow parsing `Value` from untrusted input), in

@@ -1,4 +1,4 @@
-# SDR-0001: Server Unseal and Key Management
+# SecDR-0001: Server Unseal and Key Management
 
 Status: Accepted (standalone server mode retired per ADR-0013; key-custody and rotation posture retained)  
 Date: 2026-02-28 (updated 2026-11-13)
@@ -43,7 +43,7 @@ Tooling guardrails:
   under the detected repository root.
 - Do not treat gitignored paths as safe; `.gitignore` can change or be removed.
 - Secret input channels for CLI/key-unseal paths are governed by
-  [SDR-0002](SDR-0002-secret-input-channels-and-cli-arg-policy.md).
+  [SecDR-0002](SecDR-0002-secret-input-channels-and-cli-arg-policy.md).
 
 ## Rationale
 
@@ -69,7 +69,7 @@ already-existing ciphertext.
 
 ## Notes
 
-This SDR was originally carried forward from a prior internal Go implementation
+This SecDR was originally carried forward from a prior internal Go implementation
 (unpublished). Standalone `seclusor` server/daemon mode was retired in
 [ADR-0013](ADR-0013-value-free-control-plane-and-mcp-boundary.md); the
 non-repository identity custody, unseal channel guardrails, and re-encryption
