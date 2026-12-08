@@ -309,6 +309,27 @@ pub fn is_hybrid_recipient_shape(recipient: &str) -> bool {
     recipient.starts_with("age1pq1")
 }
 
+/// Refuse a secrets-document encryption target set that holds a hybrid key.
+///
+/// Applies to every document encryption (bundle and inline values), whether or
+/// not the document records `recipients` metadata. `index` in the error is the
+/// position in `recipients`.
+pub fn ensure_document_target_recipients<I, S>(recipients: I) -> crate::error::Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for (index, recipient) in recipients.into_iter().enumerate() {
+        if is_hybrid_recipient_shape(recipient.as_ref()) {
+            return Err(SeclusorError::Validation(format!(
+                "target recipient {index} is a hybrid post-quantum key; secrets documents \
+                 encrypted to hybrid keys require schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Structural shape check for an age X25519 recipient string.
 ///
 /// Implements [`AGE_RECIPIENT_PATTERN`] without a regex crate.
@@ -724,6 +745,19 @@ mod tests {
             err.to_string().contains("recipients[1] is a hybrid"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn document_targets_refuse_hybrid_keys() {
+        let classic = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+        let hybrid = format!("age1pq1{}", "q".repeat(1952));
+        ensure_document_target_recipients([classic]).expect("classic targets");
+        ensure_document_target_recipients(Vec::<String>::new()).expect("empty set");
+        let err = ensure_document_target_recipients([classic, hybrid.as_str()])
+            .expect_err("hybrid target refused");
+        let msg = err.to_string();
+        assert!(msg.contains("target recipient 1 is a hybrid"), "{msg}");
+        assert!(msg.contains("\"v1.2.0\""), "{msg}");
     }
 
     #[test]

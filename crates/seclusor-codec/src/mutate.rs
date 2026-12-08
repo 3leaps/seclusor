@@ -365,10 +365,7 @@ where
 }
 
 fn ensure_recipients(recipients: &[Recipient]) -> Result<()> {
-    if recipients.is_empty() {
-        return Err(CodecError::EmptyRecipientSet);
-    }
-    Ok(())
+    crate::ensure_document_targets(recipients)
 }
 
 /// Assert every inline ciphertext string except the optionally mutated key is
@@ -613,6 +610,55 @@ mod tests {
                 .as_ref()
                 .unwrap(),
             &before_b
+        );
+    }
+
+    #[test]
+    fn mutations_refuse_hybrid_targets() {
+        let recipient = fixture_recipient();
+        let identity = fixture_identity();
+        let hybrid = Identity::generate(seclusor_crypto::RecipientKind::Hybrid).to_public();
+        let refused = |err: CodecError| {
+            let msg = err.to_string();
+            assert!(
+                matches!(err, CodecError::Core(_)) && msg.contains("hybrid post-quantum key"),
+                "{msg}"
+            );
+        };
+
+        // Inline document holding classic metadata and ciphertext.
+        let inline = crate::encrypt_inline(&plain_secrets(), std::slice::from_ref(&recipient))
+            .expect("classic inline");
+        refused(
+            set_inline_value(
+                &inline,
+                "demo",
+                "A_KEY",
+                "new-value",
+                std::slice::from_ref(&hybrid),
+                SetInlineValueOptions::default(),
+            )
+            .expect_err("set"),
+        );
+        refused(
+            reencrypt_all_inline(
+                &inline,
+                std::slice::from_ref(&identity),
+                &[recipient.clone(), hybrid.clone()],
+            )
+            .expect_err("reencrypt"),
+        );
+
+        let bundle = crate::encrypt_bundle(&plain_secrets(), std::slice::from_ref(&recipient))
+            .expect("classic bundle");
+        refused(
+            mutate_bundle(
+                &bundle,
+                std::slice::from_ref(&identity),
+                std::slice::from_ref(&hybrid),
+                |_| panic!("must refuse before decrypting"),
+            )
+            .expect_err("mutate bundle"),
         );
     }
 

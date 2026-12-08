@@ -1096,6 +1096,7 @@ pub fn rekey_bundle_ciphertext(
     old_identities: &[Identity],
     new_recipients: &[Recipient],
 ) -> Result<Vec<u8>> {
+    ensure_document_targets(new_recipients)?;
     let plaintext = seclusor_crypto::decrypt(ciphertext, old_identities)?;
     Ok(seclusor_crypto::encrypt(&plaintext, new_recipients)?)
 }
@@ -1106,6 +1107,7 @@ pub fn rekey_inline_value(
     old_identities: &[Identity],
     new_recipients: &[Recipient],
 ) -> Result<String> {
+    ensure_document_targets(new_recipients)?;
     let plaintext = seclusor_crypto::decrypt_inline_value(inline_ciphertext, old_identities)?;
     Ok(seclusor_crypto::encrypt_inline_value(
         &plaintext,
@@ -1121,6 +1123,7 @@ pub fn rekey_inline_document(
     old_identities: &[Identity],
     new_recipients: &[Recipient],
 ) -> Result<SecretsFile> {
+    ensure_document_targets(new_recipients)?;
     validate_strict(secrets)?;
 
     let mut out = secrets.clone();
@@ -1158,6 +1161,14 @@ pub fn rekey_inline_document(
 
     validate_strict(&out)?;
     Ok(out)
+}
+
+/// Secrets documents (bundle and inline values) refuse hybrid target keys.
+fn ensure_document_targets(recipients: &[Recipient]) -> Result<()> {
+    seclusor_core::validate::ensure_document_target_recipients(
+        recipients.iter().map(ToString::to_string),
+    )?;
+    Ok(())
 }
 
 fn parse_recipients_env_value(value: &str) -> Result<Vec<Recipient>> {
@@ -1893,6 +1904,41 @@ mod tests {
             err,
             seclusor_crypto::CryptoError::DecryptionFailed
         ));
+    }
+
+    #[test]
+    fn rekey_helpers_refuse_hybrid_document_targets() {
+        let old_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let old_recipient = old_identity.to_public();
+        let hybrid = Identity::generate(seclusor_crypto::RecipientKind::Hybrid).to_public();
+        let targets = [old_recipient.clone(), hybrid];
+        let refused = |err: KeyringError| {
+            let msg = err.to_string();
+            assert!(
+                matches!(err, KeyringError::Core(_)) && msg.contains("hybrid post-quantum key"),
+                "{msg}"
+            );
+        };
+
+        let document = fixture_rekey_document(&old_recipient);
+        refused(
+            rekey_inline_document(&document, std::slice::from_ref(&old_identity), &targets)
+                .expect_err("document"),
+        );
+        let inline = document.projects[0].credentials["ENC"]
+            .value
+            .clone()
+            .expect("inline value");
+        refused(
+            rekey_inline_value(&inline, std::slice::from_ref(&old_identity), &targets)
+                .expect_err("value"),
+        );
+        let bundle =
+            seclusor_crypto::encrypt(b"{}", std::slice::from_ref(&old_recipient)).expect("bundle");
+        refused(
+            rekey_bundle_ciphertext(&bundle, std::slice::from_ref(&old_identity), &targets)
+                .expect_err("bundle"),
+        );
     }
 
     #[test]
