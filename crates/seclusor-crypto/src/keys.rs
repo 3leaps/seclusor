@@ -55,6 +55,10 @@ impl FromStr for RecipientKind {
     }
 }
 
+// age 0.13 deprecates the classic X25519 types to steer new keys to hybrid.
+// seclusor keeps classic keys supported for existing files and recipients,
+// so the allowance is confined to the classic variant's own sites.
+#[allow(deprecated)]
 #[derive(Clone)]
 enum RecipientInner {
     Classic(age::x25519::Recipient),
@@ -89,6 +93,7 @@ impl Recipient {
         }
     }
 
+    #[allow(deprecated)]
     fn from_classic(recipient: age::x25519::Recipient) -> Self {
         let encoded = recipient.to_string();
         Recipient {
@@ -105,6 +110,7 @@ impl FromStr for Recipient {
     ///
     /// Recipient types seclusor does not support are refused with an error
     /// that names the type.
+    #[allow(deprecated)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Ok(recipient) = s.parse::<age::x25519::Recipient>() {
             return Ok(Recipient::from_classic(recipient));
@@ -188,6 +194,7 @@ pub struct Identity {
 
 impl Identity {
     /// Generate a new identity of the given kind.
+    #[allow(deprecated)]
     pub fn generate(kind: RecipientKind) -> Self {
         match kind {
             RecipientKind::Classic => Identity {
@@ -269,6 +276,24 @@ mod tests {
         assert!(secret.expose_secret().starts_with("AGE-SECRET-KEY-1"));
         let parsed: Identity = secret.expose_secret().parse().expect("parse");
         assert_eq!(parsed.to_public(), identity.to_public());
+    }
+
+    #[test]
+    fn keys_must_use_canonical_bech32_case() {
+        // Recipients are lowercase and identities uppercase, as the age
+        // reference implementation requires; the other case is refused.
+        let identity = Identity::generate(RecipientKind::Classic);
+        let recipient = identity.to_public();
+        assert!(matches!(
+            recipient.as_str().to_ascii_uppercase().parse::<Recipient>(),
+            Err(CryptoError::InvalidRecipient { .. })
+        ));
+        let secret = identity.to_secret_string();
+        let lower = zeroize::Zeroizing::new(secret.expose_secret().to_ascii_lowercase());
+        assert!(matches!(
+            lower.parse::<Identity>(),
+            Err(CryptoError::InvalidIdentity { .. })
+        ));
     }
 
     #[test]

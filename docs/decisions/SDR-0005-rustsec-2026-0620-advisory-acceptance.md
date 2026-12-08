@@ -1,6 +1,6 @@
 # SDR-0005: Acceptance of RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 (age X25519 path)
 
-Status: Accepted  
+Status: Closed (2026-12-07)  
 Date: 2026-12-04
 
 ## Context
@@ -96,6 +96,10 @@ instance only, under the conditions below.
 - Owner: seclusor maintainers (`secrev` gate).
 - **Revisit at the v0.3.0 `age` upgrade or by 2027-03-04, whichever comes
   first.**
+- **2026-12-07 closure:** the move to `age 0.13.0` replaces `x25519-dalek 2.0.1`
+  with `3.0.0`, and no `curve25519-dalek` below `5.1.0` remains in either lock
+  (both resolve `5.1.0` only). The removal condition in §5 is met; the
+  `deny.toml` ignore and both `--ignore` flags are removed in the same change.
 
 ### 5) Removal condition
 

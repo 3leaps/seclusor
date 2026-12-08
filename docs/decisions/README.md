@@ -18,9 +18,9 @@ This directory holds ADRs/SDRs/DDRs for the Rust rewrite.
 
 - `SDR-0001-server-unseal-and-key-management.md` (standalone server mode retired per ADR-0013; key-custody and rotation posture retained)
 - `SDR-0002-secret-input-channels-and-cli-arg-policy.md`
-- `SDR-0003-rustsec-2026-0173-advisory-acceptance.md` (EPR-0001 §3 record of decision; `proc-macro-error2` build-time residual)
+- `SDR-0003-rustsec-2026-0173-advisory-acceptance.md` (EPR-0001 §3 record of decision; `proc-macro-error2` build-time residual; closed 2026-12-07 by `age 0.13`)
 - `SDR-0004-rustsec-2026-0374-advisory-acceptance.md` (EPR-0001 §3 record of decision; `basic-toml` build-time residual)
-- `SDR-0005-rustsec-2026-0620-advisory-acceptance.md` (EPR-0001 §3 record of decision; `curve25519-dalek 4.1.3` AVX-512 residual on the age X25519 path)
+- `SDR-0005-rustsec-2026-0620-advisory-acceptance.md` (EPR-0001 §3 record of decision; `curve25519-dalek 4.1.3` AVX-512 residual on the age X25519 path; closed 2026-12-07 by `age 0.13`)
 
 ## Accepted DDRs
 

@@ -75,6 +75,23 @@ CORE_CRYPTO = frozenset(
         "rand",
         "rand_chacha",
         "getrandom",
+        # Crypto support crates also reachable from an out-of-scope root's lock
+        # closure; an undeclared node there is exempt from the REFUSE, so the
+        # floor is what keeps their declaration from being dropped silently.
+        "cpufeatures",
+        "typenum",
+        "zeroize_derive",
+        "cmov",
+        "const-oid",
+        "ctutils",
+        "hybrid-array",
+        # Post-quantum / hybrid KEM path (age 0.13).
+        "ml-kem",
+        "x-wing",
+        "hpke",
+        "kem",
+        "sha3",
+        "keccak",
     }
 )
 
@@ -101,6 +118,32 @@ _CRYPTO_SEED = CORE_CRYPTO | frozenset(
         "cookie-factory",
         "base64",
         "bech32",
+        # age 0.13 graph: ML-KEM / HPKE / elliptic-curve support crates.
+        "module-lattice",
+        "shake",
+        "turboshake",
+        "sponge-cursor",
+        "elliptic-curve",
+        "p256",
+        "p384",
+        "p521",
+        "primefield",
+        "primeorder",
+        "crypto-bigint",
+        "ff",
+        "group",
+        "wnaf",
+        "sec1",
+        "pkcs8",
+        "spki",
+        "der",
+        "base16ct",
+        "base64ct",
+        "cmov",
+        "ctutils",
+        "cpubits",
+        "hybrid-array",
+        "const-oid",
     }
 )
 

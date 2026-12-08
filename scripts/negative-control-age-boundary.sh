@@ -6,6 +6,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="$ROOT/scripts/check-age-boundary.py"
+# Injected dependencies use the workspace's own age requirement, so they resolve
+# from the same registry cache as the real dependency.
+AGE_REQ="$(sed -n 's/^age = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+if [ -z "$AGE_REQ" ]; then
+    printf '[negative-control-age-boundary] cannot read the age requirement from Cargo.toml\n' >&2
+    exit 2
+fi
 status=0
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -62,7 +69,7 @@ run_ws "baseline scratch copy" 0 "$ws" --unlocked
 
 # --- dependency-boundary bypasses (exit 1) ----------------------------------
 ws="$(fresh_copy)"
-printf '\n[dependencies.upstream]\npackage = "age"\nversion = "0.11"\n' >>"$ws/crates/seclusor-keyring/Cargo.toml"
+printf '\n[dependencies.upstream]\npackage = "age"\nversion = "%s"\n' "$AGE_REQ" >>"$ws/crates/seclusor-keyring/Cargo.toml"
 run_ws "renamed dependency (package = \"age\")" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
@@ -74,11 +81,11 @@ insert_after_deps "$ws/crates/seclusor-codec/Cargo.toml" '  "age" = { workspace 
 run_ws "quoted, indented key" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
-printf "\n[target.'cfg(windows)'.dependencies]\nage = \"0.11\"\n" >>"$ws/crates/seclusor-codec/Cargo.toml"
+printf "\n[target.'cfg(windows)'.dependencies]\nage = \"%s\"\n" "$AGE_REQ" >>"$ws/crates/seclusor-codec/Cargo.toml"
 run_ws "target-specific table for a non-host platform" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
-printf '\n[dev-dependencies.upstream-age]\npackage = "age"\nversion = "0.11"\n' >>"$ws/crates/seclusor/Cargo.toml"
+printf '\n[dev-dependencies.upstream-age]\npackage = "age"\nversion = "%s"\n' "$AGE_REQ" >>"$ws/crates/seclusor/Cargo.toml"
 run_ws "renamed dev-dependency" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
@@ -86,13 +93,13 @@ printf '\n[build-dependencies.age]\nworkspace = true\n' >>"$ws/crates/seclusor-f
 run_ws "build-dependency subtable" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
-printf '\n[dependencies.upstream]\npackage = "age"\nversion = "0.11"\n' >>"$ws/bindings/typescript/native/Cargo.toml"
+printf '\n[dependencies.upstream]\npackage = "age"\nversion = "%s"\n' "$AGE_REQ" >>"$ws/bindings/typescript/native/Cargo.toml"
 run_ws "TypeScript addon workspace" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
 rm -rf "$tmp/agewrap"
 mkdir -p "$tmp/agewrap/src"
-printf '[package]\nname = "agewrap"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nage = "0.11"\n' >"$tmp/agewrap/Cargo.toml"
+printf '[package]\nname = "agewrap"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nage = "%s"\n' "$AGE_REQ" >"$tmp/agewrap/Cargo.toml"
 printf 'pub use age;\n' >"$tmp/agewrap/src/lib.rs"
 printf '\n[dependencies.agewrap]\npath = "%s"\n' "$tmp/agewrap" >>"$ws/crates/seclusor-keyring/Cargo.toml"
 run_ws "indirect route through another crate" 1 "$ws" --unlocked
@@ -103,20 +110,20 @@ mv "$tmp/crypto.toml" "$ws/crates/seclusor-crypto/Cargo.toml"
 run_ws "seclusor-crypto no longer depends on age" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
-printf '\n[dependencies.upstream]\npackage = "age"\nversion = "0.11"\noptional = true\n' >>"$ws/crates/seclusor-keyring/Cargo.toml"
+printf '\n[dependencies.upstream]\npackage = "age"\nversion = "%s"\noptional = true\n' "$AGE_REQ" >>"$ws/crates/seclusor-keyring/Cargo.toml"
 run_ws "optional (feature-gated) renamed dependency" 1 "$ws" --unlocked
 
 ws="$(fresh_copy)"
 rm -rf "$tmp/shadow"
 mkdir -p "$tmp/shadow/src"
-printf '[package]\nname = "seclusor-crypto"\nversion = "9.9.9"\nedition = "2021"\n\n[dependencies]\nage = "0.11"\n' >"$tmp/shadow/Cargo.toml"
+printf '[package]\nname = "seclusor-crypto"\nversion = "9.9.9"\nedition = "2021"\n\n[dependencies]\nage = "%s"\n' "$AGE_REQ" >"$tmp/shadow/Cargo.toml"
 printf 'pub use age;\n' >"$tmp/shadow/src/lib.rs"
 printf '\n[dependencies.shadow]\npackage = "seclusor-crypto"\npath = "%s"\n' "$tmp/shadow" >>"$ws/crates/seclusor-keyring/Cargo.toml"
 run_ws "look-alike seclusor-crypto at another path" 1 "$ws" --unlocked
 
 # --- the check cannot run (exit 2) ------------------------------------------
 ws="$(fresh_copy)"
-printf '\n[dependencies.upstream]\npackage = "age"\nversion = "0.11"\n' >>"$ws/crates/seclusor-keyring/Cargo.toml"
+printf '\n[dependencies.upstream]\npackage = "age"\nversion = "%s"\n' "$AGE_REQ" >>"$ws/crates/seclusor-keyring/Cargo.toml"
 run_ws "locked run with a stale lockfile" 2 "$ws"
 
 run_ws "missing workspace root" 2 "$tmp/does-not-exist"

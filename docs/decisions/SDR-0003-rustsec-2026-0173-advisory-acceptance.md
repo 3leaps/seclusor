@@ -1,6 +1,6 @@
 # SDR-0003: Acceptance of RUSTSEC-2026-0173 (proc-macro-error2 unmaintained)
 
-Status: Accepted  
+Status: Closed (2026-12-07)  
 Date: 2026-07-20
 
 ## Context
@@ -79,6 +79,10 @@ Any additional accepted advisory requires its own separate SDR (for example,
     still pulls `proc-macro-error2` with no upstream `age 0.11.x` removal path.
     Extended revisit boundary to the **`v0.3.0` (`age 0.12`) migration or
     `2027-02-13`, whichever comes first**.
+  - **2026-12-07 closure:** the move to `age 0.13.0` resolves
+    `i18n-embed-fl 0.10.1`, which no longer depends on `proc-macro-error2`. The
+    removal condition in §5 is met; the `deny.toml` ignore and both `--ignore`
+    flags are removed in the same change.
 
 ### 5) Removal condition
 
