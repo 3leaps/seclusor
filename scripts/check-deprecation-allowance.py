@@ -8,8 +8,11 @@ The check asks the compiler rather than reading lint attributes: it runs
 `cargo check` with `--force-warn deprecated`, which no `allow`, `expect`,
 `[lints]` entry or command-line `-A` can silence, and refuses any `deprecated`
 diagnostic in seclusor's own packages whose primary span is outside
-classic.rs. It checks each workspace for one target per supported operating
-system (CHECK_TARGETS), so platform-specific code is compiled too. Rust flags
+classic.rs. It checks each workspace once on the host without `--target`, so
+build scripts and proc-macro crates get the pinned flags too, and once for each
+other target in CHECK_TARGETS (one per supported operating system), so
+platform-specific code is compiled too. The workspace's own packages are
+cleaned before each pass, so cached output is never reused. Rust flags
 are pinned through `CARGO_ENCODED_RUSTFLAGS`, which takes precedence over every
 config and environment source; rustc wrappers are disabled; `build.rustc` is
 the toolchain's own rustc (from `rustc --print sysroot`); and the
@@ -346,13 +349,9 @@ def dep_info_sources(path, workspace_dir):
     return sources
 
 
-def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
-    """Return (violations, permitted diagnostic count, compiled manifests, sources)."""
-    manifest_path = os.path.join(root, manifest)
-    if not os.path.isfile(manifest_path):
-        raise CannotRun(f"missing {manifest}")
-    workspace_dir = os.path.dirname(manifest_path)
-    cmd = [
+def cargo(rustc, *args):
+    """cargo with the compiler pinned and rustc wrappers disabled."""
+    return [
         "cargo",
         "--config",
         f"build.rustc={json.dumps(rustc)}",
@@ -360,6 +359,66 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
         'build.rustc-wrapper=""',
         "--config",
         'build.rustc-workspace-wrapper=""',
+        *args,
+    ]
+
+
+def run_cargo(cmd, cwd, what):
+    proc = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=compiler_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
+        raise CannotRun(f"{what} failed:\n{tail}")
+    return proc.stdout
+
+
+def workspace_packages(manifest_path, rustc):
+    out = run_cargo(
+        cargo(
+            rustc,
+            "metadata",
+            "--manifest-path",
+            manifest_path,
+            "--no-deps",
+            "--locked",
+            "--format-version",
+            "1",
+        ),
+        os.path.dirname(manifest_path),
+        f"cargo metadata for {manifest_path}",
+    )
+    return sorted(p["name"] for p in json.loads(out)["packages"])
+
+
+def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
+    """Return (violations, permitted diagnostic count, compiled manifests, sources).
+
+    `target` None is the host pass: without `--target`, cargo applies the
+    pinned flags to build scripts and proc-macro crates too.
+    """
+    manifest_path = os.path.join(root, manifest)
+    if not os.path.isfile(manifest_path):
+        raise CannotRun(f"missing {manifest}")
+    workspace_dir = os.path.dirname(manifest_path)
+    label = target or "host"
+    target_args = ["--target", target] if target else []
+    # The workspace's own units always rebuild, so no earlier run's cached
+    # output stands in for this compiler's diagnostics.
+    clean = ["clean", "--manifest-path", manifest_path, "--target-dir", target_dir]
+    for name in workspace_packages(manifest_path, rustc):
+        clean += ["-p", name]
+    run_cargo(
+        cargo(rustc, *clean, *target_args), workspace_dir, f"cargo clean ({label})"
+    )
+    cmd = cargo(
+        rustc,
         "check",
         "--manifest-path",
         manifest_path,
@@ -367,12 +426,11 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
         "--all-targets",
         "--all-features",
         "--locked",
-        "--target",
-        target,
+        *target_args,
         "--message-format=json",
         "--target-dir",
         target_dir,
-    ]
+    )
     proc = subprocess.run(
         cmd,
         cwd=workspace_dir,
@@ -384,7 +442,7 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
     )
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
-        raise CannotRun(f"cargo check failed for {manifest} ({target}):\n{tail}")
+        raise CannotRun(f"cargo check failed for {manifest} ({label}):\n{tail}")
 
     violations = []
     permitted_hits = 0
@@ -402,7 +460,7 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
             infos = dep_info_files(message)
             if not infos:
                 raise CannotRun(
-                    f"no dep-info for {message.get('target', {}).get('name')} ({target})"
+                    f"no dep-info for {message.get('target', {}).get('name')} ({label})"
                 )
             for info in infos:
                 sources |= dep_info_sources(info, workspace_dir)
@@ -424,7 +482,7 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
                 continue
             shown = os.path.relpath(os.path.realpath(path), root)
             text = diagnostic.get("message", "").splitlines()[0]
-            violations.append(f"{shown}:{span.get('line_start')}: {text} ({target})")
+            violations.append(f"{shown}:{span.get('line_start')}: {text} ({label})")
     return violations, permitted_hits, compiled, sources
 
 
@@ -469,10 +527,15 @@ def main():
         manifests = MANIFESTS[:1] if args.skip_typescript else MANIFESTS
         rustc = toolchain_rustc(root)
         ensure_targets_installed(root, rustc, targets)
+        host = re.search(r"^host: (\S+)$", run_rustc(root, rustc, "-vV"), re.M)
+        if not host:
+            raise CannotRun("cannot determine the host target")
+        # The host pass also covers build scripts and proc-macro crates.
+        passes = [None] + [t for t in targets if t != host.group(1)]
         compiled = set()
         sources = set()
         for manifest in manifests:
-            for target in targets:
+            for target in passes:
                 found, permitted_hits, built, read = compiler_findings(
                     root, manifest, target, target_dir, permitted, rustc
                 )
@@ -482,7 +545,7 @@ def main():
                 if permitted_hits == 0:
                     raise CannotRun(
                         f"no deprecated diagnostics from {PERMITTED_FILE} for {manifest} "
-                        f"({target}); --force-warn did not take effect"
+                        f"({target or 'host'}); --force-warn did not take effect"
                     )
         # Every source file the compiler read inside the repository, wherever
         # it lives; build output in the target directory is compiled code.

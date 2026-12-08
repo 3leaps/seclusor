@@ -184,6 +184,21 @@ printf '[build]\nrustc = "%s"\n' "$tmp/strip.sh" | outer_config
 run_case "build.rustc stripping one crate (classic.rs still reports)" 1 "$ws" "$COMPILER"
 clear_outer_config
 
+# A cached build whose compiler dropped the warnings for one crate must not
+# stand in for the check's own compile.
+name="cached build from another compiler"
+if selected "$name"; then
+    ws="$(fresh_copy)"
+    probe "" "$ws/$keyring"
+    write_stripper "seclusor_keyring"
+    (cd "$ws" && env RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= \
+        CARGO_ENCODED_RUSTFLAGS="--force-warn$(printf '\037')deprecated" \
+        cargo --config "build.rustc=\"$tmp/strip.sh\"" check --workspace --all-targets \
+        --all-features --locked --target-dir "$target" -q >/dev/null 2>&1) ||
+        log "$name: priming build failed"
+    run_case "$name" 1 "$ws" "$COMPILER"
+fi
+
 ws="$(fresh_copy)"
 mkdir -p "$ws/crates/seclusor-keyring/.cargo"
 printf '[build]\njobs = 1\n' >"$ws/crates/seclusor-keyring/.cargo/config.toml"
@@ -259,6 +274,25 @@ printf "$OFF" >"$ws/docs/nested.txt"
 printf 'include ! { "../../../docs/nested.txt" }\n' >"$ws/crates/seclusor-keyring/src/outer.inc"
 printf '\nuse core::include as inc;\ninc!("outer.inc");\n' >>"$ws/$keyring"
 run_case "renamed include! of a nested include outside the roots" 1 "$ws" "docs/nested.txt"
+
+# Host units: build scripts and proc-macro crates.
+ws="$(fresh_copy)"
+printf '#[deprecated]\nfn _old_probe() {}\n#[allow(deprecated)]\nfn main() { _old_probe() }\n' \
+    >"$ws/crates/seclusor-keyring/build.rs"
+run_case "allowed deprecated use in a build script" 1 "$ws" "seclusor-keyring/build.rs"
+
+ws="$(fresh_copy)"
+mkdir -p "$ws/crates/probe-macro/src"
+printf '[package]\nname = "probe-macro"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n[lib]\nproc-macro = true\n' \
+    >"$ws/crates/probe-macro/Cargo.toml"
+printf '#[deprecated]\nfn _old_probe() {}\n#[allow(deprecated)]\n#[proc_macro]\npub fn probe(_: proc_macro::TokenStream) -> proc_macro::TokenStream { _old_probe(); Default::default() }\n' \
+    >"$ws/crates/probe-macro/src/lib.rs"
+sed -i.bak 's|^  "crates/seclusor",$|  "crates/seclusor",\n  "crates/probe-macro",|' "$ws/Cargo.toml" && rm "$ws/Cargo.toml.bak"
+grep -q '"crates/probe-macro"' "$ws/Cargo.toml" || {
+    log "probe-macro member not added [FAIL]"
+    status=1
+}
+run_case "allowed deprecated use in a proc-macro crate" 1 "$ws" "probe-macro/src/lib.rs"
 
 # Platform-specific code is compiled for its own target.
 ws="$(fresh_copy)"
