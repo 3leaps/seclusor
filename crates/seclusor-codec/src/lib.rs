@@ -487,6 +487,7 @@ pub fn convert_bundle_to_inline(
     identities: &[Identity],
     recipients: &[Recipient],
 ) -> Result<SecretsFile> {
+    ensure_nonempty_recipients(recipients)?;
     let plaintext = decrypt_bundle(bundle_ciphertext, identities)?;
     encrypt_inline(&plaintext, recipients)
 }
@@ -497,6 +498,7 @@ pub fn convert_bundle_to_inline_with_passphrase(
     decrypt_passphrase: &str,
     recipients: &[Recipient],
 ) -> Result<SecretsFile> {
+    ensure_nonempty_recipients(recipients)?;
     let plaintext = decrypt_bundle_with_passphrase(bundle_ciphertext, decrypt_passphrase)?;
     encrypt_inline(&plaintext, recipients)
 }
@@ -954,16 +956,29 @@ mod tests {
         assert_hybrid_target_refused(encrypt_bundle(&secrets, &targets[1..]));
         assert_hybrid_target_refused(encrypt_inline(&secrets, &targets[1..]));
 
+        // Conversions refuse before decrypting: an identity or passphrase that
+        // cannot decrypt the source still yields the target refusal.
+        let stranger = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let bundle = encrypt_bundle(&secrets, &targets[..1]).expect("classic bundle");
         assert_hybrid_target_refused(convert_bundle_to_inline(
             &bundle,
-            &[fixture_identity()],
+            std::slice::from_ref(&stranger),
+            &targets[1..],
+        ));
+        assert_hybrid_target_refused(convert_bundle_to_inline_with_passphrase(
+            &bundle,
+            "not-the-passphrase",
             &targets[1..],
         ));
         let inline = encrypt_inline(&secrets, &targets[..1]).expect("classic inline");
         assert_hybrid_target_refused(convert_inline_to_bundle(
             &inline,
-            &[fixture_identity()],
+            std::slice::from_ref(&stranger),
+            &targets[1..],
+        ));
+        assert_hybrid_target_refused(convert_inline_to_bundle_with_passphrase(
+            &inline,
+            "not-the-passphrase",
             &targets[1..],
         ));
     }
