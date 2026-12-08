@@ -31,3 +31,17 @@ subtle = "2"
 thiserror = "2"
 zeroize = "1"
 libc = "0.2"
+
+# Passphrase encryption uses a fixed scrypt work factor, which is slow without
+# optimisation. Optimise the scrypt crates in dev and test builds only.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

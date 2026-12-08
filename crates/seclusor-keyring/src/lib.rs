@@ -213,7 +213,12 @@ fn decrypt_protected_identity_bytes(
         passphrase,
         raw_bytes.len(),
     )
-    .map_err(|_| KeyringError::ProtectedIdentityDecryptFailed)?;
+    .map_err(|err| match err {
+        err @ seclusor_crypto::CryptoError::ScryptWorkFactorTooHigh { .. } => {
+            KeyringError::Crypto(err)
+        }
+        _ => KeyringError::ProtectedIdentityDecryptFailed,
+    })?;
 
     // Validate in place so the only owned copy is itself zeroizing.
     let inner =
@@ -1588,6 +1593,74 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("alpha-green"));
         assert!(!msg.contains("beta-red"));
+    }
+
+    /// Rewrite the scrypt work factor inside a protected identity file's
+    /// armor. The header MAC no longer matches, but the work-factor check
+    /// runs before any key derivation.
+    fn with_protected_work_factor(file: &str, log_n: u8) -> String {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let begin = file.find(AGE_ARMOR_BEGIN).expect("armor begin");
+        let (comments, armored) = file.split_at(begin);
+        let mut lines = armored.lines();
+        let first = lines.next().expect("begin line");
+        let body: String = lines
+            .by_ref()
+            .take_while(|line| !line.starts_with("-----END"))
+            .collect();
+        let mut binary = STANDARD.decode(body).expect("armor base64");
+        let stanza = binary
+            .windows(10)
+            .position(|w| w == b"-> scrypt ")
+            .expect("scrypt stanza");
+        let line_end = stanza + binary[stanza..].iter().position(|b| *b == b'\n').unwrap();
+        let factor_start = stanza
+            + binary[stanza..line_end]
+                .iter()
+                .rposition(|b| *b == b' ')
+                .unwrap()
+            + 1;
+        binary.splice(factor_start..line_end, log_n.to_string().into_bytes());
+        let encoded = STANDARD.encode(&binary);
+        let mut out = format!("{comments}{first}\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str("-----END AGE ENCRYPTED FILE-----\n");
+        out
+    }
+
+    #[test]
+    fn load_protected_identity_reports_excessive_work_factor() {
+        let _guard = cwd_lock().lock().expect("lock cwd");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("identity-work-factor.txt");
+        let passphrase = SecretString::from("alpha-green-42");
+        generate_identity_file_with_passphrase(&path, &passphrase).expect("generate");
+
+        let original = std::fs::read_to_string(&path).expect("read");
+        std::fs::write(&path, with_protected_work_factor(&original, 23)).expect("write");
+
+        let err = match load_identity_file_with_passphrase(&path, &passphrase) {
+            Ok(_) => panic!("must refuse an excessive work factor"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                KeyringError::Crypto(seclusor_crypto::CryptoError::ScryptWorkFactorTooHigh {
+                    required: 23,
+                    max: 22
+                })
+            ),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("work factor 23"), "{msg}");
+        assert!(!msg.contains("wrong passphrase"), "{msg}");
+        assert!(!msg.contains("alpha-green"), "{msg}");
     }
 
     #[test]

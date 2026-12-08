@@ -78,6 +78,16 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `encrypt_with_passphrase_armored_into` and
   `decrypt_armored_with_passphrase_bounded`. CLI, file formats, FFI, Go and
   TypeScript behaviour are unchanged.
+- Passphrase encryption (protected identity files and passphrase bundles) uses
+  a fixed scrypt work factor of 18 instead of one timed on the local machine,
+  and decryption accepts work factors up to 22 regardless of machine speed or
+  load. Both values match the age reference implementation. Data above 22 is
+  refused with a distinct error that says the passphrase was not tried
+  (`CryptoError::ScryptWorkFactorTooHigh`, a new variant), instead of
+  `wrong passphrase or corrupted identity file` / `decryption failed`.
+  Files written by earlier seclusor releases open unless their work factor is
+  above 22, which earlier releases could write or accept on fast machines;
+  open those with the earlier release and re-protect them.
 
 ### Security
 

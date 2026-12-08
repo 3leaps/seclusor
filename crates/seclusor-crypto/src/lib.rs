@@ -24,6 +24,44 @@ use zeroize::Zeroizing;
 
 const MAX_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
 
+/// scrypt work factor (`log2 N`) for new passphrase encryption.
+///
+/// Fixed rather than timed on the local machine, so a file written on one
+/// machine opens on any other. Matches the age reference implementation.
+const SCRYPT_WORK_FACTOR: u8 = 18;
+
+/// Highest scrypt work factor (`log2 N`) accepted when decrypting.
+///
+/// Fixed rather than derived from local timing, so machine speed and load
+/// never change which files open. Matches the age reference implementation;
+/// it bounds the CPU and memory a passphrase-encrypted input can demand.
+const SCRYPT_MAX_WORK_FACTOR: u8 = 22;
+
+fn passphrase_encryptor(passphrase: SecretString, work_factor: u8) -> Result<age::Encryptor> {
+    let mut recipient = age::scrypt::Recipient::new(passphrase);
+    recipient.set_work_factor(work_factor);
+    age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+        .map_err(|_| CryptoError::EncryptionFailed)
+}
+
+fn passphrase_identity(passphrase: SecretString, max_work_factor: u8) -> age::scrypt::Identity {
+    let mut identity = age::scrypt::Identity::new(passphrase);
+    identity.set_max_work_factor(max_work_factor);
+    identity
+}
+
+/// Map an age decryption error on a passphrase path. A work factor above the
+/// limit is reported as such; the passphrase was never tried.
+fn passphrase_decrypt_error(err: age::DecryptError, max_work_factor: u8) -> CryptoError {
+    match err {
+        age::DecryptError::ExcessiveWork { required, .. } => CryptoError::ScryptWorkFactorTooHigh {
+            required,
+            max: max_work_factor,
+        },
+        _ => CryptoError::DecryptionFailed,
+    }
+}
+
 pub use error::{CryptoError, Result};
 #[cfg(feature = "signing")]
 pub use signing::{
@@ -257,7 +295,10 @@ where
 /// Encrypt plaintext using a human passphrase (scrypt mode).
 pub fn encrypt_with_passphrase(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     ensure_size_limit("plaintext", plaintext.len(), MAX_BUNDLE_PLAINTEXT_BYTES)?;
-    let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(passphrase.to_owned()));
+    let encryptor = passphrase_encryptor(
+        SecretString::from(passphrase.to_owned()),
+        SCRYPT_WORK_FACTOR,
+    )?;
 
     let mut ciphertext = Vec::new();
     let mut writer = encryptor
@@ -272,13 +313,25 @@ pub fn encrypt_with_passphrase(plaintext: &[u8], passphrase: &str) -> Result<Vec
 }
 
 /// Decrypt ciphertext using a human passphrase (scrypt mode).
+///
+/// Data that asks for an scrypt work factor above the accepted maximum is
+/// refused with [`CryptoError::ScryptWorkFactorTooHigh`].
 pub fn decrypt_with_passphrase(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
+    decrypt_with_passphrase_max(ciphertext, passphrase, SCRYPT_MAX_WORK_FACTOR)
+}
+
+fn decrypt_with_passphrase_max(
+    ciphertext: &[u8],
+    passphrase: &str,
+    max_work_factor: u8,
+) -> Result<Vec<u8>> {
     let decryptor =
         age::Decryptor::new_buffered(ciphertext).map_err(|_| CryptoError::InvalidCiphertext)?;
-    let passphrase_identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
+    let passphrase_identity =
+        passphrase_identity(SecretString::from(passphrase.to_owned()), max_work_factor);
     let mut reader = decryptor
         .decrypt(std::iter::once(&passphrase_identity as &dyn age::Identity))
-        .map_err(|_| CryptoError::DecryptionFailed)?;
+        .map_err(|err| passphrase_decrypt_error(err, max_work_factor))?;
     let mut out = read_to_vec_with_limit_zeroizing(
         &mut reader,
         MAX_DECRYPT_PLAINTEXT_BYTES,
@@ -299,9 +352,10 @@ pub fn encrypt_with_passphrase_armored_into(
     passphrase: &SecretString,
 ) -> Result<()> {
     ensure_size_limit("plaintext", plaintext.len(), MAX_BUNDLE_PLAINTEXT_BYTES)?;
-    let encryptor = age::Encryptor::with_user_passphrase(SecretString::from(
-        passphrase.expose_secret().to_owned(),
-    ));
+    let encryptor = passphrase_encryptor(
+        SecretString::from(passphrase.expose_secret().to_owned()),
+        SCRYPT_WORK_FACTOR,
+    )?;
     let armor_writer = age::armor::ArmoredWriter::wrap_output(out, age::armor::Format::AsciiArmor)
         .map_err(|_| CryptoError::EncryptionFailed)?;
     let mut writer = encryptor
@@ -322,20 +376,38 @@ pub fn encrypt_with_passphrase_armored_into(
 ///
 /// The buffer never grows, so no plaintext is left behind in abandoned
 /// allocations. Plaintext that fills the buffer is refused
-/// (`SizeLimitExceeded`); every other failure is `DecryptionFailed`.
+/// (`SizeLimitExceeded`), and a work factor above the accepted maximum is
+/// refused (`ScryptWorkFactorTooHigh`); every other failure is
+/// `DecryptionFailed`.
 pub fn decrypt_armored_with_passphrase_bounded(
     armored: &[u8],
     passphrase: &SecretString,
     capacity: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    decrypt_armored_with_passphrase_bounded_max(
+        armored,
+        passphrase,
+        capacity,
+        SCRYPT_MAX_WORK_FACTOR,
+    )
+}
+
+fn decrypt_armored_with_passphrase_bounded_max(
+    armored: &[u8],
+    passphrase: &SecretString,
+    capacity: usize,
+    max_work_factor: u8,
+) -> Result<Zeroizing<Vec<u8>>> {
     let armored_reader = age::armor::ArmoredReader::new(armored);
     let decryptor =
         age::Decryptor::new_buffered(armored_reader).map_err(|_| CryptoError::DecryptionFailed)?;
-    let identity =
-        age::scrypt::Identity::new(SecretString::from(passphrase.expose_secret().to_owned()));
+    let identity = passphrase_identity(
+        SecretString::from(passphrase.expose_secret().to_owned()),
+        max_work_factor,
+    );
     let mut reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .map_err(|_| CryptoError::DecryptionFailed)?;
+        .map_err(|err| passphrase_decrypt_error(err, max_work_factor))?;
     let mut buf = Zeroizing::new(vec![0u8; capacity]);
     let mut total = 0usize;
     loop {
@@ -813,6 +885,129 @@ mod tests {
 
         assert!(matches!(err, CryptoError::DecryptionFailed));
         assert!(!msg.contains("bad passphrase"));
+    }
+
+    /// The `log2 N` argument of the scrypt stanza in a binary age header.
+    fn scrypt_stanza_work_factor(header: &[u8]) -> u8 {
+        let text = String::from_utf8_lossy(header);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("-> scrypt "))
+            .expect("scrypt stanza");
+        line.rsplit(' ').next().unwrap().parse().expect("log_n")
+    }
+
+    /// Rewrite the scrypt stanza's work factor. The header MAC no longer
+    /// matches, but the work-factor check runs before any key derivation.
+    fn with_scrypt_work_factor(ciphertext: &[u8], log_n: u8) -> Vec<u8> {
+        let current = scrypt_stanza_work_factor(ciphertext);
+        let text_end = ciphertext
+            .windows(4)
+            .position(|w| w == b"\n---")
+            .expect("header end");
+        let header = String::from_utf8(ciphertext[..text_end].to_vec()).expect("utf8 header");
+        let rewritten = header.replacen(&format!(" {current}\n"), &format!(" {log_n}\n"), 1);
+        assert_ne!(rewritten, header, "stanza rewritten");
+        let mut out = rewritten.into_bytes();
+        out.extend_from_slice(&ciphertext[text_end..]);
+        out
+    }
+
+    fn armor(binary: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut writer =
+            age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)
+                .expect("armor");
+        writer.write_all(binary).expect("armor write");
+        writer.finish().expect("armor finish");
+        out
+    }
+
+    fn dearmor(armored: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        age::armor::ArmoredReader::new(armored)
+            .read_to_end(&mut out)
+            .expect("dearmor");
+        out
+    }
+
+    #[test]
+    fn passphrase_encryption_uses_the_fixed_work_factor() {
+        // Literal, not the const: the write factor is part of the interop
+        // contract with the age reference implementation.
+        let binary = encrypt_with_passphrase(b"payload", "fixed factor").expect("encrypt");
+        assert_eq!(scrypt_stanza_work_factor(&binary), 18);
+
+        let mut armored = Vec::new();
+        encrypt_with_passphrase_armored_into(
+            &mut armored,
+            b"payload",
+            &SecretString::from("fixed factor".to_owned()),
+        )
+        .expect("encrypt armored");
+        assert_eq!(scrypt_stanza_work_factor(&dearmor(&armored)), 18);
+    }
+
+    #[test]
+    fn work_factor_limit_is_inclusive_and_refuses_before_the_passphrase() {
+        let passphrase = "limit check";
+        let mut ciphertext = Vec::new();
+        let mut writer = passphrase_encryptor(SecretString::from(passphrase.to_owned()), 12)
+            .expect("encryptor")
+            .wrap_output(&mut ciphertext)
+            .expect("wrap");
+        writer.write_all(b"payload").expect("write");
+        writer.finish().expect("finish");
+
+        assert_eq!(
+            decrypt_with_passphrase_max(&ciphertext, passphrase, 12).expect("at the limit"),
+            b"payload"
+        );
+        // Over the limit: refused as excessive work even with a wrong passphrase,
+        // because no key derivation is attempted.
+        let err = decrypt_with_passphrase_max(&ciphertext, "wrong passphrase", 11)
+            .expect_err("over the limit");
+        assert!(matches!(
+            err,
+            CryptoError::ScryptWorkFactorTooHigh {
+                required: 12,
+                max: 11
+            }
+        ));
+        assert!(!err.to_string().contains("wrong passphrase"));
+
+        let armored = armor(&ciphertext);
+        let secret = SecretString::from(passphrase.to_owned());
+        let opened = decrypt_armored_with_passphrase_bounded_max(&armored, &secret, 1024, 12)
+            .expect("armored at the limit");
+        assert_eq!(&opened[..], b"payload");
+        assert!(matches!(
+            decrypt_armored_with_passphrase_bounded_max(&armored, &secret, 1024, 11),
+            Err(CryptoError::ScryptWorkFactorTooHigh {
+                required: 12,
+                max: 11
+            })
+        ));
+    }
+
+    #[test]
+    fn work_factor_above_the_fixed_maximum_is_refused() {
+        let passphrase = "fixed maximum";
+        let ciphertext = encrypt_with_passphrase(b"payload", passphrase).expect("encrypt");
+        let excessive = with_scrypt_work_factor(&ciphertext, 23);
+        let err = decrypt_with_passphrase(&excessive, passphrase).expect_err("refused");
+        assert!(matches!(
+            err,
+            CryptoError::ScryptWorkFactorTooHigh {
+                required: 23,
+                max: 22
+            }
+        ));
+
+        let secret = SecretString::from(passphrase.to_owned());
+        let err = decrypt_armored_with_passphrase_bounded(&armor(&excessive), &secret, 4096)
+            .expect_err("armored refused");
+        assert!(matches!(err, CryptoError::ScryptWorkFactorTooHigh { .. }));
     }
 
     #[test]
