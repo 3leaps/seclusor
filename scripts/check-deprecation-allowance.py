@@ -11,8 +11,10 @@ diagnostic in seclusor's own packages whose primary span is outside
 classic.rs. It checks each workspace once on the host without `--target`, so
 build scripts and proc-macro crates get the pinned flags too, and once for each
 other target in CHECK_TARGETS (one per supported operating system), so
-platform-specific code is compiled too. The workspace's own packages are
-cleaned before each pass, so cached output is never reused. Rust flags
+platform-specific code is compiled too; a host pass whose output lands under a
+target triple (a configured `build.target`) cannot pass. Every path package in
+the resolved graph is cleaned before each pass, so cached output is never
+reused. Rust flags
 are pinned through `CARGO_ENCODED_RUSTFLAGS`, which takes precedence over every
 config and environment source; rustc wrappers are disabled; `build.rustc` is
 the toolchain's own rustc (from `rustc --print sysroot`); and the
@@ -76,6 +78,7 @@ SCRUBBED_ENV = (
     "CARGO_BUILD_RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_TARGET",
     "RUSTC_BOOTSTRAP",
     "__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS",
 )
@@ -379,14 +382,18 @@ def run_cargo(cmd, cwd, what):
     return proc.stdout
 
 
-def workspace_packages(manifest_path, rustc):
+def local_packages(manifest_path, rustc):
+    """{real manifest path: package name} for every path package in the graph.
+
+    Workspace members and path dependencies alike, from the resolved graph.
+    """
     out = run_cargo(
         cargo(
             rustc,
             "metadata",
             "--manifest-path",
             manifest_path,
-            "--no-deps",
+            "--all-features",
             "--locked",
             "--format-version",
             "1",
@@ -394,7 +401,11 @@ def workspace_packages(manifest_path, rustc):
         os.path.dirname(manifest_path),
         f"cargo metadata for {manifest_path}",
     )
-    return sorted(p["name"] for p in json.loads(out)["packages"])
+    return {
+        os.path.realpath(p["manifest_path"]): p["name"]
+        for p in json.loads(out)["packages"]
+        if p.get("source") is None
+    }
 
 
 def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
@@ -409,10 +420,12 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
     workspace_dir = os.path.dirname(manifest_path)
     label = target or "host"
     target_args = ["--target", target] if target else []
-    # The workspace's own units always rebuild, so no earlier run's cached
-    # output stands in for this compiler's diagnostics.
+    # Every path package rebuilds (cleaning by name also cleans any other
+    # package of that name), so no earlier run's cached output stands in for
+    # this compiler's diagnostics.
+    local = local_packages(manifest_path, rustc)
     clean = ["clean", "--manifest-path", manifest_path, "--target-dir", target_dir]
-    for name in workspace_packages(manifest_path, rustc):
+    for name in sorted(set(local.values())):
         clean += ["-p", name]
     run_cargo(
         cargo(rustc, *clean, *target_args), workspace_dir, f"cargo clean ({label})"
@@ -444,6 +457,9 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
         tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
         raise CannotRun(f"cargo check failed for {manifest} ({label}):\n{tail}")
 
+    # Host-pass output lives directly under the target directory, not under a
+    # target triple.
+    host_dir = os.path.join(target_dir, "debug")
     violations = []
     permitted_hits = 0
     compiled = set()
@@ -456,7 +472,20 @@ def compiler_findings(root, manifest, target, target_dir, permitted, rustc):
         if not str(message.get("package_id", "")).startswith("path+file://"):
             continue
         if message.get("reason") == "compiler-artifact":
-            compiled.add(os.path.realpath(message.get("manifest_path", "")))
+            built = os.path.realpath(message.get("manifest_path", ""))
+            if built not in local:
+                raise CannotRun(
+                    f"{built}: compiled path package was not cleaned ({label})"
+                )
+            if target is None and not all(
+                within(os.path.realpath(f), host_dir)
+                for f in message.get("filenames") or []
+            ):
+                raise CannotRun(
+                    "the host pass compiled for another target "
+                    "(build.target in a cargo configuration?)"
+                )
+            compiled.add(built)
             infos = dep_info_files(message)
             if not infos:
                 raise CannotRun(

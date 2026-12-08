@@ -74,6 +74,9 @@ keyring="crates/seclusor-keyring/src/lib.rs"
 keyring_toml="crates/seclusor-keyring/Cargo.toml"
 classic="crates/seclusor-crypto/src/classic.rs"
 
+# Record packages added to a scratch copy in its Cargo.lock, offline.
+relock() { (cd "$1" && cargo metadata --offline --format-version 1 >/dev/null 2>&1); }
+
 # A deprecated function and a caller, appended to the keyring crate.
 probe() {
     local attrs="$1"
@@ -199,6 +202,29 @@ if selected "$name"; then
     run_case "$name" 1 "$ws" "$COMPILER"
 fi
 
+name="cached build of a path dependency outside the workspace members"
+if selected "$name"; then
+    ws="$(fresh_copy)"
+    mkdir -p "$ws/crates/probe-dep/src"
+    printf '[package]\nname = "probe-dep"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n' \
+        >"$ws/crates/probe-dep/Cargo.toml"
+    printf '#[deprecated]\npub fn old() {}\n#[allow(deprecated)]\npub fn call() { old() }\n' \
+        >"$ws/crates/probe-dep/src/lib.rs"
+    sed -i.bak 's|^resolver = "2"$|resolver = "2"\nexclude = ["crates/probe-dep"]|' "$ws/Cargo.toml"
+    sed -i.bak 's|^\[dependencies\]$|[dependencies]\nprobe-dep = { path = "../probe-dep" }|' \
+        "$ws/$keyring_toml"
+    rm "$ws/Cargo.toml.bak" "$ws/$keyring_toml.bak"
+    relock "$ws"
+    grep -q 'name = "probe-dep"' "$ws/Cargo.lock" || log "$name: probe-dep not locked"
+    write_stripper "probe_dep"
+    (cd "$ws" && env RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= \
+        CARGO_ENCODED_RUSTFLAGS="--force-warn$(printf '\037')deprecated" \
+        cargo --config "build.rustc=\"$tmp/strip.sh\"" check --workspace --all-targets \
+        --all-features --locked --target-dir "$target" -q >/dev/null 2>&1) ||
+        log "$name: priming build failed"
+    run_case "$name" 1 "$ws" "probe-dep/src/lib.rs"
+fi
+
 ws="$(fresh_copy)"
 mkdir -p "$ws/crates/seclusor-keyring/.cargo"
 printf '[build]\njobs = 1\n' >"$ws/crates/seclusor-keyring/.cargo/config.toml"
@@ -288,11 +314,24 @@ printf '[package]\nname = "probe-macro"\nversion = "0.0.0"\nedition = "2021"\npu
 printf '#[deprecated]\nfn _old_probe() {}\n#[allow(deprecated)]\n#[proc_macro]\npub fn probe(_: proc_macro::TokenStream) -> proc_macro::TokenStream { _old_probe(); Default::default() }\n' \
     >"$ws/crates/probe-macro/src/lib.rs"
 sed -i.bak 's|^  "crates/seclusor",$|  "crates/seclusor",\n  "crates/probe-macro",|' "$ws/Cargo.toml" && rm "$ws/Cargo.toml.bak"
-grep -q '"crates/probe-macro"' "$ws/Cargo.toml" || {
-    log "probe-macro member not added [FAIL]"
-    status=1
-}
+relock "$ws"
+grep -q 'name = "probe-macro"' "$ws/Cargo.lock" || log "probe-macro not locked"
 run_case "allowed deprecated use in a proc-macro crate" 1 "$ws" "probe-macro/src/lib.rs"
+
+BUILD_PROBE='#[deprecated]\nfn _old_probe() {}\n#[allow(deprecated)]\nfn main() { _old_probe() }\n'
+ws="$(fresh_copy)"
+printf "$BUILD_PROBE" >"$ws/crates/seclusor-keyring/build.rs"
+run_case "build script with CARGO_BUILD_TARGET set" 1 "$ws" "seclusor-keyring/build.rs" \
+    CARGO_BUILD_TARGET="$HOST"
+
+name="build script with build.target in an ancestor configuration"
+if selected "$name"; then
+    ws="$(fresh_copy)"
+    printf "$BUILD_PROBE" >"$ws/crates/seclusor-keyring/build.rs"
+    printf '[build]\ntarget = "%s"\n' "$HOST" | outer_config
+    run_case "$name" 2 "$ws" "host pass compiled for another target"
+    clear_outer_config
+fi
 
 # Platform-specific code is compiled for its own target.
 ws="$(fresh_copy)"
