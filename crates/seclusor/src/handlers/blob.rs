@@ -11775,36 +11775,34 @@ mod tests {
         fs::write(&blob, MIXED_FIXTURE).expect("write blob");
         let state = dir.path().join("state.json");
 
-        handle_blob_rekey_batch_with_policy(
-            BlobRekeyBatchArgs {
-                files: vec![],
-                dir: Some(packs.clone()),
-                glob: "*.age".to_string(),
-                recursive: false,
-                apply: true,
-                state: Some(state.clone()),
-                backup: false,
-                fail_fast: true,
-                json: false,
-                write_recipients: None,
-                allow_self_lockout: false,
-                allow_large: false,
-                recipients: RecipientArgs {
-                    recipients: vec![hybrid_r.to_string()],
-                    recipient_files: vec![],
-                    recipient_env_var: None,
-                },
-                prior_recipients: PriorRecipientArgs::default(),
-                identities: IdentityArgs {
-                    identity_files: vec![hybrid_path.clone()],
-                    identity_public_key: None,
-                },
-                verify_identities: VerifyIdentityArgs::default(),
-                passphrase: PassphraseArgs::default(),
+        let batch_args = || BlobRekeyBatchArgs {
+            files: vec![],
+            dir: Some(packs.clone()),
+            glob: "*.age".to_string(),
+            recursive: false,
+            apply: true,
+            state: Some(state.clone()),
+            backup: false,
+            fail_fast: true,
+            json: false,
+            write_recipients: None,
+            allow_self_lockout: false,
+            allow_large: false,
+            recipients: RecipientArgs {
+                recipients: vec![hybrid_r.to_string()],
+                recipient_files: vec![],
+                recipient_env_var: None,
             },
-            true,
-        )
-        .expect("batch apply over a mixed blob");
+            prior_recipients: PriorRecipientArgs::default(),
+            identities: IdentityArgs {
+                identity_files: vec![hybrid_path.clone()],
+                identity_public_key: None,
+            },
+            verify_identities: VerifyIdentityArgs::default(),
+            passphrase: PassphraseArgs::default(),
+        };
+        handle_blob_rekey_batch_with_policy(batch_args(), true)
+            .expect("batch apply over a mixed blob");
 
         let rekeyed = fs::read(&blob).unwrap();
         assert_eq!(
@@ -11824,6 +11822,15 @@ mod tests {
         assert_eq!(record["status"], "rekeyed");
         assert_eq!(record["stanzas_before"], 2);
         assert_eq!(record["stanzas_after"], 1);
+
+        // A second run resumes from the journal: the hybrid census matches
+        // the target, so the blob is already done and is not re-encrypted.
+        handle_blob_rekey_batch_with_policy(batch_args(), true).expect("resume");
+        assert_eq!(
+            fs::read(&blob).unwrap(),
+            rekeyed,
+            "already-done blob is unchanged"
+        );
     }
 
     #[test]
