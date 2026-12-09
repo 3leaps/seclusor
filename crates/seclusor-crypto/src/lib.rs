@@ -1247,12 +1247,17 @@ mod tests {
             b"--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n".as_slice(),
             b"--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".as_slice(),
         ] {
-            // A short or otherwise malformed MAC followed by a line far over
-            // the byte limit: refused without reading that line.
+            // A malformed MAC line followed by stanza lines far over the
+            // limits: refused at the MAC line, without reading further.
             let mut file = b"age-encryption.org/v1\n-> X25519 AAAA\nAAAA\n".to_vec();
             file.extend_from_slice(mac_line);
-            file.extend(std::iter::repeat_n(b'A', 4 * MAX_HEADER_BYTES));
-            file.push(b'\n');
+            while file.len() < 4 * MAX_HEADER_BYTES {
+                file.extend_from_slice(b"-> X25519 AAAA\nAAAA\n");
+            }
+            assert!(matches!(
+                ensure_header_within_limits(&file, CryptoError::InvalidCiphertext),
+                Err(CryptoError::InvalidCiphertext)
+            ));
             assert!(matches!(
                 decrypt(&file, std::slice::from_ref(&identity)),
                 Err(CryptoError::DecryptionFailed)
