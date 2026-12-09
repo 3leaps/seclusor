@@ -13,6 +13,18 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::cli::{IdentityArgs, PassphraseArgs, RecipientArgs};
 use crate::error::{CliError, CliResult};
 
+/// Resolve the target recipients of a secrets-document encryption.
+///
+/// Same sources as [`resolve_recipients`] (read once), then the document rule:
+/// secrets documents refuse hybrid keys. Call it before unlocking any identity.
+pub(crate) fn resolve_document_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipient>> {
+    let recipients = resolve_recipients(args)?;
+    seclusor_core::validate::ensure_document_target_recipients(
+        recipients.iter().map(ToString::to_string),
+    )?;
+    Ok(recipients)
+}
+
 pub(crate) fn resolve_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipient>> {
     let mut recipients = Vec::new();
 
@@ -54,6 +66,7 @@ pub(crate) fn resolve_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipien
             recipients.len()
         )));
     }
+    seclusor_crypto::ensure_single_recipient_kind(&recipients)?;
 
     Ok(recipients)
 }
@@ -659,5 +672,38 @@ mod tests {
         })
         .expect_err("must reject > MAX_RECIPIENTS");
         assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn resolve_recipients_refuses_mixed_kinds_across_sources() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let classic = seclusor_keyring::generate_identity().recipient;
+        let hybrid = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid)
+            .to_public()
+            .to_string();
+        let file = dir.path().join("hybrid.txt");
+        fs::write(&file, format!("{hybrid}\n")).expect("write");
+
+        let err = resolve_recipients(&RecipientArgs {
+            recipients: vec![classic],
+            recipient_files: vec![file.clone()],
+            recipient_env_var: None,
+        })
+        .expect_err("mixed classic and hybrid targets");
+        assert!(
+            matches!(
+                err,
+                CliError::Crypto(seclusor_crypto::CryptoError::MixedRecipientKinds)
+            ),
+            "{err}"
+        );
+
+        let hybrid_only = resolve_recipients(&RecipientArgs {
+            recipients: vec![],
+            recipient_files: vec![file],
+            recipient_env_var: None,
+        })
+        .expect("hybrid-only targets resolve");
+        assert_eq!(hybrid_only.len(), 1);
     }
 }

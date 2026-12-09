@@ -4,6 +4,7 @@
 //! lanyte-attest) will link this crate directly.
 
 pub mod acl;
+mod classic;
 mod error;
 mod keys;
 #[cfg(feature = "signing")]
@@ -177,6 +178,7 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
     if recipients.is_empty() {
         return Err(CryptoError::MissingRecipients);
     }
+    ensure_single_recipient_kind(recipients)?;
     ensure_size_limit("plaintext", plaintext.len(), MAX_BUNDLE_PLAINTEXT_BYTES)?;
 
     let encryptor = age::Encryptor::with_recipients(recipients.iter().map(Recipient::as_age))
@@ -192,6 +194,21 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
     writer.finish().map_err(|_| CryptoError::EncryptionFailed)?;
 
     Ok(ciphertext)
+}
+
+/// Refuse a recipient set that mixes classic and hybrid keys
+/// ([`CryptoError::MixedRecipientKinds`]).
+///
+/// [`encrypt`] applies this before age (which refuses mixed sets too), so the
+/// rule holds regardless of the age version. Callers that resolve a target set
+/// early can apply it before doing any other work.
+pub fn ensure_single_recipient_kind(recipients: &[Recipient]) -> Result<()> {
+    let mut kinds = recipients.iter().map(Recipient::kind);
+    let first = kinds.next();
+    if kinds.any(|kind| Some(kind) != first) {
+        return Err(CryptoError::MixedRecipientKinds);
+    }
+    Ok(())
 }
 
 /// Encrypt plaintext for recipients specified as string values.
@@ -227,24 +244,57 @@ pub fn is_scrypt_ciphertext(ciphertext: &[u8]) -> Result<bool> {
     Ok(decryptor.is_scrypt())
 }
 
-/// Count X25519 recipient stanzas in an age ciphertext header.
+/// Recipient stanzas in an age header, counted by kind.
 ///
-/// Accepts binary and ASCII-armored age files. Used as a tripwire against
-/// document `recipients` metadata (one X25519 stanza per recipient). Does not
-/// prove which public keys were used — only the stanza count.
-///
-/// Scrypt-only files return `0` X25519 stanzas (callers should refuse those
-/// via [`is_scrypt_ciphertext`] before treating count as canonical).
-pub fn count_x25519_recipient_stanzas(ciphertext: &[u8]) -> Result<usize> {
-    Ok(count_recipient_stanzas(ciphertext)?.0)
+/// A census counts kinds; it does not establish which keys a file is
+/// encrypted to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StanzaCensus {
+    /// Classic X25519 stanzas (`-> X25519`).
+    pub classic: usize,
+    /// Hybrid ML-KEM-768 + X25519 stanzas (`-> mlkem768x25519`).
+    pub hybrid: usize,
+    /// Passphrase stanzas (`-> scrypt`).
+    pub scrypt: usize,
+    /// Any other recipient stanza (tagged, plugin, ssh, unknown).
+    pub other: usize,
 }
 
-/// Count `(x25519_stanzas, non_x25519_recipient_stanzas)` in an age ciphertext header.
+impl StanzaCensus {
+    /// The census a file encrypted to exactly `recipients` must have.
+    pub fn expected_for(recipients: &[Recipient]) -> Self {
+        let mut census = StanzaCensus::default();
+        for recipient in recipients {
+            match recipient.kind() {
+                RecipientKind::Classic => census.classic += 1,
+                RecipientKind::Hybrid => census.hybrid += 1,
+            }
+        }
+        census
+    }
+
+    /// Total recipient stanzas of every kind.
+    pub fn total(&self) -> usize {
+        self.classic + self.hybrid + self.scrypt + self.other
+    }
+}
+
+impl std::fmt::Display for StanzaCensus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "classic {}, hybrid {}, scrypt {}, other {}",
+            self.classic, self.hybrid, self.scrypt, self.other
+        )
+    }
+}
+
+/// Count recipient stanzas by kind in an age ciphertext header.
 ///
-/// Accepts binary and ASCII-armored age files. Age v1 random grease stanzas
-/// (`-> <tag>-grease ...`, RFC / C2SP age v1 specification) are ignored by all
-/// compliant recipients and are not counted as recipient stanzas.
-pub fn count_recipient_stanzas(ciphertext: &[u8]) -> Result<(usize, usize)> {
+/// Accepts binary and ASCII-armored age files. Age v1 grease stanzas
+/// (`-> <tag>-grease ...`) are ignored by every compliant recipient and are
+/// not counted. The scan stops at the header MAC line.
+pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
     // Normalize armored → binary stream for a single scan path.
     let mut normalized = Vec::new();
     {
@@ -254,26 +304,54 @@ pub fn count_recipient_stanzas(ciphertext: &[u8]) -> Result<(usize, usize)> {
             .map_err(|_| CryptoError::InvalidCiphertext)?;
     }
     // Age v1 headers list recipient stanzas as ASCII lines beginning with "-> TAG ".
-    // X25519 is the only recipient type seclusor writes for data documents.
     // Scan bytes (payload after --- is binary and not UTF-8).
-    let mut x25519_count = 0usize;
-    let mut other_count = 0usize;
+    let mut census = StanzaCensus::default();
     for line in normalized.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.starts_with(b"-> X25519 ") || line == b"-> X25519" {
-            x25519_count = x25519_count.saturating_add(1);
-        } else if let Some(rest) = line.strip_prefix(b"-> ") {
+        if let Some(rest) = line.strip_prefix(b"-> ") {
             let tag = rest.split(|&b| b == b' ').next().unwrap_or(rest);
-            if !tag.ends_with(b"-grease") {
-                other_count = other_count.saturating_add(1);
-            }
+            let slot = match tag {
+                b"X25519" => &mut census.classic,
+                b"mlkem768x25519" => &mut census.hybrid,
+                b"scrypt" => &mut census.scrypt,
+                _ if tag.ends_with(b"-grease") => continue,
+                _ => &mut census.other,
+            };
+            *slot = slot.saturating_add(1);
         }
-        // Header ends at the MAC line; stop so payload bytes cannot inflate count.
+        // Header ends at the MAC line; stop so payload bytes cannot inflate counts.
         if line.starts_with(b"---") {
             break;
         }
     }
-    Ok((x25519_count, other_count))
+    Ok(census)
+}
+
+/// Count recipient stanzas by kind in a `sec:age:v1:<base64>` inline value.
+pub fn inline_recipient_stanza_census(inline_ciphertext: &str) -> Result<StanzaCensus> {
+    let raw = decode_inline_ciphertext(inline_ciphertext)?;
+    recipient_stanza_census(&raw)
+}
+
+/// Count X25519 recipient stanzas in an age ciphertext header.
+///
+/// Accepts binary and ASCII-armored age files. Used as a tripwire against
+/// document `recipients` metadata (one X25519 stanza per recipient). Does not
+/// prove which public keys were used — only the stanza count.
+///
+/// Scrypt-only files return `0` X25519 stanzas (callers should refuse those
+/// via [`is_scrypt_ciphertext`] before treating count as canonical).
+pub fn count_x25519_recipient_stanzas(ciphertext: &[u8]) -> Result<usize> {
+    Ok(recipient_stanza_census(ciphertext)?.classic)
+}
+
+/// Count `(x25519_stanzas, non_x25519_recipient_stanzas)` in an age ciphertext header.
+///
+/// Every stanza other than X25519 (hybrid, scrypt and any other tag) counts
+/// in the second value. Grease stanzas are not counted.
+pub fn count_recipient_stanzas(ciphertext: &[u8]) -> Result<(usize, usize)> {
+    let census = recipient_stanza_census(ciphertext)?;
+    Ok((census.classic, census.hybrid + census.scrypt + census.other))
 }
 
 /// Count X25519 stanzas in a `sec:age:v1:<base64>` inline ciphertext value.
@@ -873,6 +951,136 @@ mod tests {
 
         assert!(matches!(err, CryptoError::DecryptionFailed));
         assert!(!msg.contains("supersecret-plaintext"));
+    }
+
+    #[test]
+    fn hybrid_recipients_round_trip_binary_and_inline() {
+        let identities = [
+            Identity::generate(RecipientKind::Hybrid),
+            Identity::generate(RecipientKind::Hybrid),
+        ];
+        let recipients: Vec<Recipient> = identities.iter().map(Identity::to_public).collect();
+        let plaintext = b"hybrid payload";
+
+        let ciphertext = encrypt(plaintext, &recipients).expect("encrypt");
+        for identity in &identities {
+            let out = decrypt(&ciphertext, std::slice::from_ref(identity)).expect("decrypt");
+            assert_eq!(out, plaintext);
+        }
+
+        let inline = encrypt_inline_value(plaintext, &recipients).expect("inline encrypt");
+        let out = decrypt_inline_value(&inline, &identities[1..]).expect("inline decrypt");
+        assert_eq!(out, plaintext);
+
+        let classic = Identity::generate(RecipientKind::Classic);
+        assert!(matches!(
+            decrypt(&ciphertext, &[classic]),
+            Err(CryptoError::DecryptionFailed)
+        ));
+    }
+
+    #[test]
+    fn stanza_census_counts_each_kind() {
+        let classic: Vec<Recipient> = (0..2)
+            .map(|_| Identity::generate(RecipientKind::Classic).to_public())
+            .collect();
+        let hybrid: Vec<Recipient> = (0..3)
+            .map(|_| Identity::generate(RecipientKind::Hybrid).to_public())
+            .collect();
+
+        let ct = encrypt(b"x", &classic).expect("classic");
+        let census = recipient_stanza_census(&ct).expect("census");
+        assert_eq!(census, StanzaCensus::expected_for(&classic));
+        assert_eq!((census.classic, census.hybrid, census.total()), (2, 0, 2));
+        assert_eq!(count_recipient_stanzas(&ct).expect("count"), (2, 0));
+
+        let ct = encrypt(b"x", &hybrid).expect("hybrid");
+        let census = recipient_stanza_census(&ct).expect("census");
+        assert_eq!(census, StanzaCensus::expected_for(&hybrid));
+        assert_eq!((census.classic, census.hybrid, census.total()), (0, 3, 3));
+        // Legacy counter: hybrid stanzas are not X25519.
+        assert_eq!(count_recipient_stanzas(&ct).expect("count"), (0, 3));
+        assert_eq!(
+            recipient_stanza_census(&armor(&ct)).expect("armored census"),
+            census
+        );
+
+        let inline = encrypt_inline_value(b"x", &hybrid).expect("inline");
+        assert_eq!(
+            inline_recipient_stanza_census(&inline).expect("inline census"),
+            census
+        );
+
+        let ct = encrypt_with_passphrase(b"x", "census").expect("scrypt");
+        let census = recipient_stanza_census(&ct).expect("census");
+        assert_eq!((census.scrypt, census.total()), (1, 1));
+        // Legacy counter: scrypt stanzas are not X25519.
+        assert_eq!(count_recipient_stanzas(&ct).expect("count"), (0, 1));
+    }
+
+    #[test]
+    fn stanza_census_skips_grease_and_stops_at_the_mac() {
+        let header = b"age-encryption.org/v1\n\
+            -> X25519 a\nAAAA\n\
+            -> mlkem768x25519 b\nAAAA\n\
+            -> zz-grease c\nAAAA\n\
+            -> piv-p256 d\nAAAA\n\
+            -> scrypt e 18\nAAAA\n\
+            --- mac\n\
+            -> X25519 payload-bytes-look-like-a-stanza\n";
+        let census = recipient_stanza_census(header).expect("census");
+        assert_eq!(
+            census,
+            StanzaCensus {
+                classic: 1,
+                hybrid: 1,
+                scrypt: 1,
+                other: 1,
+            }
+        );
+        assert_eq!(census.to_string(), "classic 1, hybrid 1, scrypt 1, other 1");
+        // Legacy counter: everything that is not X25519, grease excluded.
+        assert_eq!(count_recipient_stanzas(header).expect("count"), (1, 3));
+    }
+
+    #[test]
+    fn mixed_recipient_kinds_are_refused_before_encryption() {
+        let classic = Identity::generate(RecipientKind::Classic).to_public();
+        let hybrid = Identity::generate(RecipientKind::Hybrid).to_public();
+        for set in [
+            vec![classic.clone(), hybrid.clone()],
+            vec![hybrid.clone(), classic.clone()],
+            vec![hybrid.clone(), hybrid.clone(), classic.clone()],
+        ] {
+            assert!(matches!(
+                encrypt(b"payload", &set),
+                Err(CryptoError::MixedRecipientKinds)
+            ));
+            assert!(matches!(
+                encrypt_inline_value(b"payload", &set),
+                Err(CryptoError::MixedRecipientKinds)
+            ));
+        }
+    }
+
+    #[test]
+    fn identity_files_accept_classic_and_hybrid_lines_only() {
+        let classic = Identity::generate(RecipientKind::Classic);
+        let hybrid = Identity::generate(RecipientKind::Hybrid);
+        let contents = format!(
+            "# two identities\n{}\n\n{}\n",
+            classic.to_secret_string().expose_secret(),
+            hybrid.to_secret_string().expose_secret()
+        );
+        let parsed = parse_identity_file_contents(&contents).expect("parse");
+        let kinds: Vec<RecipientKind> = parsed.iter().map(Identity::kind).collect();
+        assert_eq!(kinds, [RecipientKind::Classic, RecipientKind::Hybrid]);
+
+        let plugin = format!("{contents}AGE-PLUGIN-YUBIKEY-1QQQQQQQQQQQQQQQQQQQQQQ\n");
+        assert!(matches!(
+            parse_identity_file_contents(&plugin),
+            Err(CryptoError::InvalidIdentityFileLine { line: 5 })
+        ));
     }
 
     #[test]

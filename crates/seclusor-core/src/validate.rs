@@ -264,9 +264,20 @@ fn validate_recipients_field(recipients: &[String], errors: &mut Vec<SeclusorErr
                 "recipients[{index}] must not contain leading/trailing whitespace"
             )));
         }
-        if !is_valid_age_recipient_shape(recipient) {
+        if recipient.len() > MAX_RECIPIENT_LEN {
+            errors.push(SeclusorError::Validation(format!(
+                "recipients[{index}] exceeds maximum length of {MAX_RECIPIENT_LEN} \
+                 characters (actual: {})",
+                recipient.len()
+            )));
+        } else if !is_valid_age_recipient_shape(recipient) {
             errors.push(SeclusorError::Validation(format!(
                 "recipients[{index}] is not a valid age recipient public key"
+            )));
+        } else if is_hybrid_recipient_shape(recipient) {
+            errors.push(SeclusorError::Validation(format!(
+                "recipients[{index}] is a hybrid post-quantum key; recipients metadata \
+                 with hybrid keys requires schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
             )));
         }
         if !seen.insert(recipient.as_str()) {
@@ -285,6 +296,38 @@ fn validate_recipients_field(recipients: &[String], errors: &mut Vec<SeclusorErr
         }
         prev = Some(recipient.as_str());
     }
+}
+
+/// Schema version that document recipients metadata with hybrid keys requires.
+///
+/// No supported schema version allows them yet, so documents with hybrid
+/// recipients are refused on read and write.
+const HYBRID_RECIPIENTS_SCHEMA_VERSION: &str = "v1.2.0";
+
+/// Whether a recipient string has the hybrid post-quantum prefix (`age1pq1`).
+pub fn is_hybrid_recipient_shape(recipient: &str) -> bool {
+    recipient.starts_with("age1pq1")
+}
+
+/// Refuse a secrets-document encryption target set that holds a hybrid key.
+///
+/// Applies to every document encryption (bundle and inline values), whether or
+/// not the document records `recipients` metadata. `index` in the error is the
+/// position in `recipients`.
+pub fn ensure_document_target_recipients<I, S>(recipients: I) -> crate::error::Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for (index, recipient) in recipients.into_iter().enumerate() {
+        if is_hybrid_recipient_shape(recipient.as_ref()) {
+            return Err(SeclusorError::Validation(format!(
+                "target recipient {index} is a hybrid post-quantum key; secrets documents \
+                 encrypted to hybrid keys require schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Structural shape check for an age X25519 recipient string.
@@ -328,9 +371,22 @@ pub fn normalize_recipients(recipients: Vec<String>) -> crate::error::Result<Vec
                 "recipients[{index}] must not be empty"
             )));
         }
+        if trimmed.len() > MAX_RECIPIENT_LEN {
+            return Err(SeclusorError::Validation(format!(
+                "recipients[{index}] exceeds maximum length of {MAX_RECIPIENT_LEN} \
+                 characters (actual: {})",
+                trimmed.len()
+            )));
+        }
         if !is_valid_age_recipient_shape(trimmed) {
             return Err(SeclusorError::Validation(format!(
                 "recipients[{index}] is not a valid age recipient public key"
+            )));
+        }
+        if is_hybrid_recipient_shape(trimmed) {
+            return Err(SeclusorError::Validation(format!(
+                "recipients[{index}] is a hybrid post-quantum key; recipients metadata \
+                 with hybrid keys requires schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
             )));
         }
         normalized.push(trimmed.to_string());
@@ -662,6 +718,67 @@ mod tests {
         assert!(errors
             .iter()
             .any(|e| e.to_string().contains("not a valid age recipient")));
+    }
+
+    #[test]
+    fn hybrid_recipients_require_schema_v1_2_0() {
+        let hybrid = format!("age1pq1{}", "q".repeat(1952));
+        let mut sf = valid_file();
+        sf.schema_version = "v1.1.0".to_string();
+        sf.projects[0].credentials.clear();
+        sf.recipients = Some(vec![hybrid.clone()]);
+        let errors = validate(&sf);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.to_string().contains("hybrid post-quantum key")
+                    && e.to_string().contains("\"v1.2.0\"")),
+            "expected hybrid schema error, got {errors:?}"
+        );
+
+        let err = normalize_recipients(vec![
+            "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
+            hybrid,
+        ])
+        .expect_err("hybrid refused");
+        assert!(
+            err.to_string().contains("recipients[1] is a hybrid"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn document_targets_refuse_hybrid_keys() {
+        let classic = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+        let hybrid = format!("age1pq1{}", "q".repeat(1952));
+        ensure_document_target_recipients([classic]).expect("classic targets");
+        ensure_document_target_recipients(Vec::<String>::new()).expect("empty set");
+        let err = ensure_document_target_recipients([classic, hybrid.as_str()])
+            .expect_err("hybrid target refused");
+        let msg = err.to_string();
+        assert!(msg.contains("target recipient 1 is a hybrid"), "{msg}");
+        assert!(msg.contains("\"v1.2.0\""), "{msg}");
+    }
+
+    #[test]
+    fn recipient_length_is_capped() {
+        let at_cap = format!("age1{}", "q".repeat(MAX_RECIPIENT_LEN - 4));
+        assert!(normalize_recipients(vec![at_cap.clone()]).is_ok());
+        let over = format!("{at_cap}q");
+        let err = normalize_recipients(vec![over.clone()]).expect_err("over cap");
+        assert!(err.to_string().contains("exceeds maximum length"), "{err}");
+
+        let mut sf = valid_file();
+        sf.schema_version = "v1.1.0".to_string();
+        sf.projects[0].credentials.clear();
+        sf.recipients = Some(vec![over]);
+        let errors = validate(&sf);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.to_string().contains("exceeds maximum length")),
+            "{errors:?}"
+        );
     }
 
     #[test]

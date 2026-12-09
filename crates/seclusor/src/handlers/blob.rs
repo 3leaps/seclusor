@@ -605,6 +605,23 @@ fn classify_blob_ciphertext_header(ciphertext: &[u8]) -> CliResult<usize> {
     Ok(x25519_stanzas)
 }
 
+/// Post-encrypt tripwire: the rekeyed header must hold exactly one stanza per
+/// target recipient, of the matching kind, and nothing else.
+fn ensure_rekeyed_census_matches(
+    new_ciphertext: &[u8],
+    target_recipients: &[Recipient],
+) -> CliResult<()> {
+    let census = seclusor_crypto::recipient_stanza_census(new_ciphertext)?;
+    let expected = seclusor_crypto::StanzaCensus::expected_for(target_recipients);
+    if census != expected {
+        return Err(CliError::Message(format!(
+            "internal error: rekeyed blob stanzas ({census}) do not match the target \
+             recipients ({expected})"
+        )));
+    }
+    Ok(())
+}
+
 /// Decrypt `ciphertext` by trying each loaded identity individually so the
 /// exact opening identity's public key (`opened_with`) is known.
 fn decrypt_blob_recording_opening_identity(
@@ -2109,14 +2126,7 @@ pub(crate) fn handle_blob_rekey_with_policy(
             "internal error: rekeyed blob unexpectedly produced scrypt header".to_string(),
         ));
     }
-    let stanzas_after = seclusor_crypto::count_x25519_recipient_stanzas(&new_ciphertext)?;
-    if stanzas_after != target_recipients.len() {
-        return Err(CliError::Message(format!(
-            "internal error: rekeyed blob stanza count ({stanzas_after}) does not match \
-             target recipient count ({})",
-            target_recipients.len()
-        )));
-    }
+    ensure_rekeyed_census_matches(&new_ciphertext, &target_recipients)?;
 
     if !target_verify_candidates.is_empty() {
         use sha2::Digest as _;
@@ -9333,13 +9343,7 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
                     "internal error: rekeyed blob unexpectedly produced scrypt header".to_string(),
                 ));
             }
-            let stanzas_after = seclusor_crypto::count_x25519_recipient_stanzas(&new_ciphertext)?;
-            if stanzas_after != target_recipients.len() {
-                return Err(CliError::Message(format!(
-                    "internal error: rekeyed blob stanza count ({stanzas_after}) does not match target recipient count ({})",
-                    target_recipients.len()
-                )));
-            }
+            ensure_rekeyed_census_matches(&new_ciphertext, &target_recipients)?;
             if !target_verify_candidates.is_empty() {
                 use sha2::Digest as _;
                 let mut expected_hasher = sha2::Sha256::new();
@@ -9380,7 +9384,8 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
                     ));
                 }
             }
-            Ok(stanzas_after)
+            // The census check above makes this the stanza count after rekey.
+            Ok(target_recipients.len())
         })();
         drop(plaintext);
 
@@ -10492,6 +10497,80 @@ mod tests {
                 entry.path().display()
             );
         }
+    }
+
+    #[test]
+    fn blob_rekey_moves_a_classic_blob_to_hybrid_recipients() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
+
+        let hybrid = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid_r = hybrid.to_public();
+        let hybrid_id_path = dir.path().join("hybrid-identity.txt");
+        let contents = format!(
+            "# public key: {hybrid_r}\n{}\n",
+            secrecy::ExposeSecret::expose_secret(&hybrid.to_secret_string())
+        );
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&hybrid_id_path)
+                .and_then(|mut f| f.write_all(contents.as_bytes()))
+                .expect("write hybrid identity");
+        }
+        #[cfg(not(unix))]
+        fs::write(&hybrid_id_path, &contents).expect("write hybrid identity");
+
+        let blob_path = dir.path().join("pack.age");
+        let initial_ct =
+            seclusor_crypto::encrypt(BLOB_REKEY_SENTINEL.as_bytes(), std::slice::from_ref(&old_r))
+                .expect("encrypt initial");
+        fs::write(&blob_path, &initial_ct).expect("write blob");
+
+        handle_blob_rekey_with_policy(
+            BlobRekeyArgs {
+                input: blob_path.clone(),
+                output: None,
+                write_recipients: None,
+                allow_self_lockout: false,
+                allow_large: false,
+                recipients: RecipientArgs {
+                    recipients: vec![hybrid_r.to_string()],
+                    recipient_files: vec![],
+                    recipient_env_var: None,
+                },
+                prior_recipients: PriorRecipientArgs {
+                    prior_recipients: vec![old_r.to_string()],
+                    prior_recipient_files: vec![],
+                },
+                identities: IdentityArgs {
+                    identity_files: vec![old_id_path],
+                    identity_public_key: None,
+                },
+                verify_identities: VerifyIdentityArgs {
+                    verify_identity_files: vec![hybrid_id_path],
+                    verify_identity_public_key: None,
+                },
+                passphrase: PassphraseArgs::default(),
+            },
+            true,
+        )
+        .expect("rekey classic -> hybrid");
+        assert_no_blob_sentinel_in_dir(dir.path());
+
+        let rekeyed = fs::read(&blob_path).expect("read rekeyed");
+        let census = seclusor_crypto::recipient_stanza_census(&rekeyed).expect("census");
+        assert_eq!(
+            census,
+            seclusor_crypto::StanzaCensus::expected_for(std::slice::from_ref(&hybrid_r))
+        );
+        let restored = seclusor_crypto::decrypt(&rekeyed, &[hybrid]).expect("decrypt rekeyed");
+        assert_eq!(restored, BLOB_REKEY_SENTINEL.as_bytes());
     }
 
     #[test]

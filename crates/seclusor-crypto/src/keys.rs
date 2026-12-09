@@ -9,8 +9,11 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 
+use seclusor_core::constants::MAX_RECIPIENT_LEN;
+
+use crate::classic::{ClassicIdentity, ClassicRecipient};
 use crate::error::CryptoError;
 
 /// The kind of an age recipient or identity.
@@ -22,13 +25,17 @@ use crate::error::CryptoError;
 pub enum RecipientKind {
     /// Classic X25519 (`age1…` / `AGE-SECRET-KEY-1…`).
     Classic,
+    /// Hybrid post-quantum ML-KEM-768 + X25519 (`age1pq1…` /
+    /// `AGE-SECRET-KEY-PQ-1…`).
+    Hybrid,
 }
 
 impl RecipientKind {
-    /// Stable lowercase name for reports and flags (`"classic"`).
+    /// Stable lowercase name for reports and flags (`"classic"`, `"hybrid"`).
     pub fn as_str(self) -> &'static str {
         match self {
             RecipientKind::Classic => "classic",
+            RecipientKind::Hybrid => "hybrid",
         }
     }
 }
@@ -48,6 +55,7 @@ impl FromStr for RecipientKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "classic" => Ok(RecipientKind::Classic),
+            "hybrid" => Ok(RecipientKind::Hybrid),
             other => Err(CryptoError::UnsupportedRecipientKind {
                 kind: other.chars().take(32).collect(),
             }),
@@ -55,13 +63,10 @@ impl FromStr for RecipientKind {
     }
 }
 
-// age 0.13 deprecates the classic X25519 types to steer new keys to hybrid.
-// seclusor keeps classic keys supported for existing files and recipients,
-// so the allowance is confined to the classic variant's own sites.
-#[allow(deprecated)]
 #[derive(Clone)]
 enum RecipientInner {
-    Classic(age::x25519::Recipient),
+    Classic(ClassicRecipient),
+    Hybrid(age::pq::Recipient),
 }
 
 /// A parsed age recipient (public key).
@@ -79,25 +84,34 @@ impl Recipient {
     pub fn kind(&self) -> RecipientKind {
         match self.inner {
             RecipientInner::Classic(_) => RecipientKind::Classic,
+            RecipientInner::Hybrid(_) => RecipientKind::Hybrid,
         }
     }
 
-    /// The canonical encoding (`age1…`).
+    /// The canonical encoding (`age1…` or `age1pq1…`).
     pub fn as_str(&self) -> &str {
         &self.encoded
     }
 
     pub(crate) fn as_age(&self) -> &dyn age::Recipient {
         match &self.inner {
-            RecipientInner::Classic(r) => r,
+            RecipientInner::Classic(r) => r.as_age(),
+            RecipientInner::Hybrid(r) => r,
         }
     }
 
-    #[allow(deprecated)]
-    fn from_classic(recipient: age::x25519::Recipient) -> Self {
-        let encoded = recipient.to_string();
+    fn from_classic(recipient: ClassicRecipient) -> Self {
+        let encoded = recipient.encode();
         Recipient {
             inner: RecipientInner::Classic(recipient),
+            encoded,
+        }
+    }
+
+    fn from_hybrid(recipient: age::pq::Recipient) -> Self {
+        let encoded = recipient.to_string();
+        Recipient {
+            inner: RecipientInner::Hybrid(recipient),
             encoded,
         }
     }
@@ -108,12 +122,22 @@ impl FromStr for Recipient {
 
     /// Parse a recipient. The input must already be trimmed.
     ///
+    /// Input longer than [`MAX_RECIPIENT_LEN`] is refused before parsing.
     /// Recipient types seclusor does not support are refused with an error
     /// that names the type.
-    #[allow(deprecated)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Ok(recipient) = s.parse::<age::x25519::Recipient>() {
+        if s.len() > MAX_RECIPIENT_LEN {
+            return Err(CryptoError::SizeLimitExceeded {
+                kind: "recipient",
+                actual: s.len(),
+                max: MAX_RECIPIENT_LEN,
+            });
+        }
+        if let Some(recipient) = ClassicRecipient::parse(s) {
             return Ok(Recipient::from_classic(recipient));
+        }
+        if let Ok(recipient) = s.parse::<age::pq::Recipient>() {
+            return Ok(Recipient::from_hybrid(recipient));
         }
         Err(match unsupported_recipient_type(s) {
             Some(kind) => CryptoError::UnsupportedRecipientType { index: 0, kind },
@@ -126,7 +150,8 @@ impl FromStr for Recipient {
 fn unsupported_recipient_type(s: &str) -> Option<&'static str> {
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("age1pq1") {
-        Some("hybrid post-quantum (age1pq1)")
+        // A supported prefix that failed to parse: invalid, not unsupported.
+        None
     } else if lower.starts_with("age1tagpq1") || lower.starts_with("age1tag1") {
         Some("tagged (age1tag1 / age1tagpq1)")
     } else if lower.starts_with("ssh-") {
@@ -181,7 +206,8 @@ impl fmt::Debug for Recipient {
 
 #[derive(Clone)]
 enum IdentityInner {
-    Classic(age::x25519::Identity),
+    Classic(ClassicIdentity),
+    Hybrid(age::pq::Identity),
 }
 
 /// A parsed age identity (secret key).
@@ -194,11 +220,13 @@ pub struct Identity {
 
 impl Identity {
     /// Generate a new identity of the given kind.
-    #[allow(deprecated)]
     pub fn generate(kind: RecipientKind) -> Self {
         match kind {
             RecipientKind::Classic => Identity {
-                inner: IdentityInner::Classic(age::x25519::Identity::generate()),
+                inner: IdentityInner::Classic(ClassicIdentity::generate()),
+            },
+            RecipientKind::Hybrid => Identity {
+                inner: IdentityInner::Hybrid(age::pq::Identity::generate()),
             },
         }
     }
@@ -207,6 +235,7 @@ impl Identity {
     pub fn kind(&self) -> RecipientKind {
         match self.inner {
             IdentityInner::Classic(_) => RecipientKind::Classic,
+            IdentityInner::Hybrid(_) => RecipientKind::Hybrid,
         }
     }
 
@@ -214,21 +243,23 @@ impl Identity {
     pub fn to_public(&self) -> Recipient {
         match &self.inner {
             IdentityInner::Classic(identity) => Recipient::from_classic(identity.to_public()),
+            IdentityInner::Hybrid(identity) => Recipient::from_hybrid(identity.to_public()),
         }
     }
 
-    /// The secret encoding (`AGE-SECRET-KEY-…`), for writing identity files.
+    /// The secret encoding (`AGE-SECRET-KEY-1…` or `AGE-SECRET-KEY-PQ-1…`),
+    /// for writing identity files.
     pub fn to_secret_string(&self) -> SecretString {
         match &self.inner {
-            IdentityInner::Classic(identity) => {
-                SecretString::from(identity.to_string().expose_secret().to_owned())
-            }
+            IdentityInner::Classic(identity) => identity.to_secret_string(),
+            IdentityInner::Hybrid(identity) => identity.to_string(),
         }
     }
 
     pub(crate) fn as_age(&self) -> &dyn age::Identity {
         match &self.inner {
-            IdentityInner::Classic(identity) => identity,
+            IdentityInner::Classic(identity) => identity.as_age(),
+            IdentityInner::Hybrid(identity) => identity,
         }
     }
 }
@@ -237,10 +268,18 @@ impl FromStr for Identity {
     type Err = CryptoError;
 
     /// Parse an identity. The input must already be trimmed.
+    ///
+    /// Only classic and hybrid identities are accepted; plugin identities are
+    /// refused.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<age::x25519::Identity>()
-            .map(|identity| Identity {
+        if let Some(identity) = ClassicIdentity::parse(s) {
+            return Ok(Identity {
                 inner: IdentityInner::Classic(identity),
+            });
+        }
+        s.parse::<age::pq::Identity>()
+            .map(|identity| Identity {
+                inner: IdentityInner::Hybrid(identity),
             })
             .map_err(|_| CryptoError::InvalidIdentity { index: 0 })
     }
@@ -255,6 +294,7 @@ impl fmt::Debug for Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secrecy::ExposeSecret;
 
     #[test]
     fn recipient_round_trips_and_compares_by_encoding() {
@@ -311,7 +351,6 @@ mod tests {
     #[test]
     fn unsupported_recipient_types_are_named() {
         let cases = [
-            ("age1pq1qqqqqqqqqqqqqqqq", "hybrid"),
             ("age1tag1qqqqqqqqqqqqqqqq", "tagged"),
             ("age1tagpq1qqqqqqqqqqqqqq", "tagged"),
             ("age1yubikey1qqqqqqqqqqqqqq", "plugin"),
@@ -326,9 +365,74 @@ mod tests {
                 other => panic!("{input}: unexpected {other:?}"),
             }
         }
+        // A supported prefix with a bad encoding is invalid, not unsupported.
+        for invalid in ["age1notbech32", "age1pq1qqqqqqqqqqqqqqqq"] {
+            assert!(
+                matches!(
+                    invalid.parse::<Recipient>(),
+                    Err(CryptoError::InvalidRecipient { .. })
+                ),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_keys_round_trip() {
+        let identity = Identity::generate(RecipientKind::Hybrid);
+        assert_eq!(identity.kind(), RecipientKind::Hybrid);
+        let recipient = identity.to_public();
+        assert_eq!(recipient.kind(), RecipientKind::Hybrid);
+        assert!(recipient.as_str().starts_with("age1pq1"));
+        assert_eq!(recipient.as_str().len(), 1959);
+        let parsed: Recipient = recipient.as_str().parse().expect("parse recipient");
+        assert_eq!(parsed, recipient);
+        assert_eq!(parsed.kind(), RecipientKind::Hybrid);
+
+        let secret = identity.to_secret_string();
+        assert!(secret.expose_secret().starts_with("AGE-SECRET-KEY-PQ-1"));
+        let reparsed: Identity = secret.expose_secret().parse().expect("parse identity");
+        assert_eq!(reparsed.kind(), RecipientKind::Hybrid);
+        assert_eq!(reparsed.to_public(), recipient);
+
+        let dbg = format!("{recipient:?} {identity:?}");
+        assert!(dbg.contains("hybrid"), "{dbg}");
+        assert!(!dbg.contains(&recipient.as_str()[..40]), "{dbg}");
+        assert!(!dbg.contains("AGE-SECRET-KEY"), "{dbg}");
+    }
+
+    #[test]
+    fn hybrid_keys_must_use_canonical_bech32_case() {
+        let identity = Identity::generate(RecipientKind::Hybrid);
+        let upper = identity.to_public().as_str().to_ascii_uppercase();
         assert!(matches!(
-            "age1notbech32".parse::<Recipient>(),
+            upper.parse::<Recipient>(),
             Err(CryptoError::InvalidRecipient { .. })
+        ));
+        let secret = identity.to_secret_string();
+        let lower = zeroize::Zeroizing::new(secret.expose_secret().to_ascii_lowercase());
+        assert!(matches!(
+            lower.parse::<Identity>(),
+            Err(CryptoError::InvalidIdentity { .. })
+        ));
+    }
+
+    #[test]
+    fn recipient_length_is_capped_before_parsing() {
+        let at_cap = format!("age1pq1{}", "q".repeat(MAX_RECIPIENT_LEN - 7));
+        assert_eq!(at_cap.len(), MAX_RECIPIENT_LEN);
+        assert!(matches!(
+            at_cap.parse::<Recipient>(),
+            Err(CryptoError::InvalidRecipient { .. })
+        ));
+        let over = format!("{at_cap}q");
+        assert!(matches!(
+            over.parse::<Recipient>(),
+            Err(CryptoError::SizeLimitExceeded {
+                kind: "recipient",
+                actual,
+                max: MAX_RECIPIENT_LEN,
+            }) if actual == MAX_RECIPIENT_LEN + 1
         ));
     }
 
@@ -339,7 +443,12 @@ mod tests {
             RecipientKind::Classic
         );
         assert_eq!(RecipientKind::Classic.to_string(), "classic");
-        for bad in ["hybrid", "", "Classic"] {
+        assert_eq!(
+            "hybrid".parse::<RecipientKind>().unwrap(),
+            RecipientKind::Hybrid
+        );
+        assert_eq!(RecipientKind::Hybrid.to_string(), "hybrid");
+        for bad in ["", "Classic", "Hybrid", "pq", "tag"] {
             assert!(matches!(
                 bad.parse::<RecipientKind>(),
                 Err(CryptoError::UnsupportedRecipientKind { .. })

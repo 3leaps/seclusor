@@ -49,6 +49,19 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `PreparedPassphraseChange` / `VerifiedProtectedIdentity` /
   `IdentityFileProtection` types, with new `KeyringError` variants for the
   passphrase-change refusals.
+- Hybrid post-quantum recipients and identities (ML-KEM-768 + X25519,
+  `age1pq1…` / `AGE-SECRET-KEY-PQ-1…`), interoperable with age 1.3, in
+  `seclusor-crypto`: `RecipientKind::Hybrid`,
+  `Identity::generate(RecipientKind::Hybrid)`, and identity files holding
+  either kind. A file is encrypted to one kind only; a recipient set that mixes
+  classic and hybrid keys is refused before encryption with
+  `CryptoError::MixedRecipientKinds` (`ensure_single_recipient_kind` applies
+  the same check on its own). `StanzaCensus`, `recipient_stanza_census` and
+  `inline_recipient_stanza_census` count header stanzas by kind.
+- `secrets blob encrypt` and `secrets blob decrypt` accept hybrid recipients
+  and identities, and `secrets blob rekey` and `secrets blob rekey-batch` can
+  rekey blobs to hybrid recipients. Commands refuse a target recipient set that
+  mixes classic and hybrid keys when they resolve it.
 
 ### Changed
 
@@ -70,14 +83,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `RecipientKind` (`RecipientKind::Classic` for X25519 keys);
   `Identity::to_secret_string` returns the secret encoding. Recipients compare,
   hash and order by their canonical encoding. Recipient types seclusor does
-  not support (hybrid, tagged, plugin, ssh) are refused by
+  not support (tagged, plugin, ssh) are refused by
   `Recipient::from_str` with `CryptoError::UnsupportedRecipientType`, which
   names the type; `parse_recipients` still reports them as
   `CryptoError::InvalidRecipient`. Only
   `seclusor-crypto` depends on `age`; `seclusor-crypto` adds
   `encrypt_with_passphrase_armored_into` and
-  `decrypt_armored_with_passphrase_bounded`. CLI, file formats, FFI, Go and
-  TypeScript behaviour are unchanged.
+  `decrypt_armored_with_passphrase_bounded`. File formats and the FFI, Go and
+  TypeScript function signatures are unchanged.
 - Passphrase encryption (protected identity files and passphrase bundles) uses
   a fixed scrypt work factor of 18 instead of one timed on the local machine,
   and decryption accepts work factors up to 22 regardless of machine speed or
@@ -88,6 +101,15 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   Files written by earlier seclusor releases open unless their work factor is
   above 22, which earlier releases could write or accept on fast machines;
   open those with the earlier release and re-protect them.
+- Recipient strings are limited to 4,096 characters, checked before parsing
+  (`MAX_RECIPIENT_LEN`). Secrets documents (bundle and inline values, through
+  the CLI, the library and the bindings) refuse hybrid recipients, both as
+  encryption targets and in `recipients` metadata
+  (`seclusor_core::validate::ensure_document_target_recipients`).
+- Passphrase-protected identity files may be up to 32 KiB (previously 8 KiB),
+  and the public-key header scan reads up to the same limit. A file is
+  recognised as protected when its first line that is neither blank nor a `#`
+  comment is `-----BEGIN AGE ENCRYPTED FILE-----`, anywhere within that limit.
 
 ### Security
 

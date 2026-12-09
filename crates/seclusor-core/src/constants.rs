@@ -7,6 +7,11 @@ pub const SCHEMA_VERSION_V1_1_0: &str = "v1.1.0";
 /// Maximum number of document-level age recipients.
 pub const MAX_RECIPIENTS: usize = 64;
 
+/// Maximum length of one recipient string, checked before parsing.
+///
+/// About twice the length of a hybrid post-quantum recipient (1,959 chars).
+pub const MAX_RECIPIENT_LEN: usize = 4096;
+
 /// Age X25519 recipient bech32 prefix pattern used by schema + validation.
 ///
 /// Full cryptographic parseability is enforced by the crypto layer at encrypt

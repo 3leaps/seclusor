@@ -10,6 +10,8 @@
 - `goneat` v0.6.0+ (for formatting and linting; CI bootstraps this pin into
   fulmen-toolbox `goneat-tools-runner-glibc:v0.5.6`, which supplies ruff)
 - `cbindgen` (for FFI header generation)
+- Standard libraries for the deprecation check's cross-target type-check:
+  `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu`
 
 ## Building
 
@@ -64,6 +66,7 @@ The CI workflow runs on every push to `main` and every PR:
 | License           | `cargo deny check licenses`                             | Dependency licenses             |
 | Advisory          | `cargo deny check advisories`                           | Known vulnerabilities           |
 | Version           | `make version-check`                                    | VERSION file matches Cargo.toml |
+| Deprecated APIs   | `make check-deprecation-allowance`                      | Classic key API use confined    |
 | Go bindings       | `go test ./...`                                         | Go wrapper tests                |
 | TS bindings       | `npm test`                                              | TypeScript NAPI tests           |
 

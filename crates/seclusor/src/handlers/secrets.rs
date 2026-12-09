@@ -23,10 +23,11 @@ use crate::error::{CliError, CliResult};
 use crate::handlers::encrypted_write::{
     apply_establishment, commit_bundle_mutation, commit_inline_ciphertext_document,
     emit_establishment_notice, emit_self_lockout_warning, emit_write_recipient_policy_notices,
-    ensure_inline_stanza_count_matches, inline_establishment_coverage_ok,
-    load_inline_full_for_write, recipient_channels_present, recipient_strings,
-    refuse_plaintext_recipient_intent, refuse_scrypt_bundle_write, resolve_set_material,
-    resolve_write_recipients, SetMaterial, ValueChannelArgs,
+    ensure_inline_metadata_targets, ensure_inline_stanza_count_matches,
+    inline_establishment_coverage_ok, load_inline_full_for_write, recipient_channels_present,
+    recipient_strings, refuse_plaintext_recipient_intent, refuse_scrypt_bundle_write,
+    resolve_explicit_document_targets, resolve_set_material, resolve_write_recipients, SetMaterial,
+    ValueChannelArgs,
 };
 use crate::io::{
     probe_write_target, read_file_with_limit, read_runtime_document_file,
@@ -34,7 +35,7 @@ use crate::io::{
     WriteTargetProbe,
 };
 use crate::lenient::{handle_unset_lenient_bytes, should_use_lenient_unset};
-use crate::resolve::{resolve_identities, resolve_recipients};
+use crate::resolve::{resolve_document_recipients, resolve_identities};
 use crate::REDACTED_OUTPUT;
 
 pub(crate) fn handle_init(args: InitArgs) -> CliResult<()> {
@@ -113,7 +114,7 @@ fn handle_init_bundle(args: InitArgs) -> CliResult<()> {
         ));
     }
 
-    let recipients = resolve_recipients(&args.recipients)?;
+    let recipients = resolve_document_recipients(&args.recipients)?;
     let as_strings = recipient_strings(&recipients);
 
     let mut secrets = SecretsFile::new(&args.project);
@@ -161,7 +162,7 @@ fn handle_init_inline(args: InitArgs) -> CliResult<()> {
         ));
     }
 
-    let recipients = resolve_recipients(&args.recipients)?;
+    let recipients = resolve_document_recipients(&args.recipients)?;
     let as_strings = recipient_strings(&recipients);
 
     let mut secrets = SecretsFile::new(&args.project);
@@ -280,6 +281,9 @@ fn handle_set_inline_encrypted(
     prior_bytes: &[u8],
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
+    // Targets and visible metadata are checked before any identity is unlocked.
+    let explicit = resolve_explicit_document_targets(&args.recipients)?;
+    ensure_inline_metadata_targets(prior_bytes)?;
     // Full-load boundary: resolve identity once and decrypt-validate every field.
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
     let secrets = load_inline_full_for_write(prior_bytes, &identities)?;
@@ -304,7 +308,7 @@ fn handle_set_inline_encrypted(
                 inline_establishment_coverage_ok(&secrets, &keys_this_write);
             let resolved = resolve_write_recipients(
                 secrets.recipients.as_deref(),
-                &args.recipients,
+                explicit.clone(),
                 coverage_for_establish,
                 allow_recipient_mismatch,
             )?;
@@ -359,12 +363,10 @@ fn handle_set_inline_encrypted(
             // Full-load already validated decryptability. Ref writes still require
             // recipient policy when metadata/explicit channels are present.
             let mut working = secrets;
-            if working.recipients.is_some()
-                || crate::handlers::encrypted_write::recipient_channels_present(&args.recipients)
-            {
+            if working.recipients.is_some() || explicit.is_some() {
                 let resolved = resolve_write_recipients(
                     working.recipients.as_deref(),
-                    &args.recipients,
+                    explicit,
                     // Ref-only does not establish (does not cover encrypted fields).
                     false,
                     allow_recipient_mismatch,
@@ -407,6 +409,7 @@ fn handle_set_bundle_encrypted(
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
     refuse_scrypt_bundle_write(prior_bytes)?;
+    let explicit = resolve_explicit_document_targets(&args.recipients)?;
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
     let material = resolve_set_material(value_channels_from_set(&mut args))?;
 
@@ -418,7 +421,7 @@ fn handle_set_bundle_encrypted(
     // Bundle establishment always permitted.
     let resolved = resolve_write_recipients(
         peek.secrets.recipients.as_deref(),
-        &args.recipients,
+        explicit.clone(),
         true,
         allow_recipient_mismatch,
     )?;
@@ -581,11 +584,12 @@ fn handle_description_only_set(args: SetArgs, allow_recipient_mismatch: bool) ->
             bytes,
         } => {
             refuse_scrypt_bundle_write(&bytes)?;
+            let explicit = resolve_explicit_document_targets(&args.recipients)?;
             let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
             let peek = seclusor_codec::resolve_runtime_document(&bytes, &identities)?;
             let resolved = resolve_write_recipients(
                 peek.secrets.recipients.as_deref(),
-                &args.recipients,
+                explicit,
                 true,
                 allow_recipient_mismatch,
             )?;
@@ -743,11 +747,12 @@ pub(crate) fn handle_unset_with_policy(
             bytes,
         } => {
             refuse_scrypt_bundle_write(&bytes)?;
+            let explicit = resolve_explicit_document_targets(&args.recipients)?;
             let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
             let peek = seclusor_codec::resolve_runtime_document(&bytes, &identities)?;
             let resolved = resolve_write_recipients(
                 peek.secrets.recipients.as_deref(),
-                &args.recipients,
+                explicit,
                 true,
                 allow_recipient_mismatch,
             )?;
@@ -1144,6 +1149,8 @@ fn handle_import_env_inline(
     prior_bytes: &[u8],
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
+    let explicit = resolve_explicit_document_targets(&args.recipients)?;
+    ensure_inline_metadata_targets(prior_bytes)?;
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
     let secrets = load_inline_full_for_write(prior_bytes, &identities)?;
     let imported = prepare_import_pairs(&secrets, &args)?;
@@ -1165,7 +1172,7 @@ fn handle_import_env_inline(
     let coverage_for_establish = inline_establishment_coverage_ok(&secrets, &keys_this_write);
     let resolved = resolve_write_recipients(
         secrets.recipients.as_deref(),
-        &args.recipients,
+        explicit.clone(),
         coverage_for_establish,
         allow_recipient_mismatch,
     )?;
@@ -1219,12 +1226,13 @@ fn handle_import_env_bundle(
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
     refuse_scrypt_bundle_write(prior_bytes)?;
+    let explicit = resolve_explicit_document_targets(&args.recipients)?;
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
     let peek = seclusor_codec::resolve_runtime_document(prior_bytes, &identities)?;
     let imported = prepare_import_pairs(&peek.secrets, &args)?;
     let resolved = resolve_write_recipients(
         peek.secrets.recipients.as_deref(),
-        &args.recipients,
+        explicit,
         true,
         allow_recipient_mismatch,
     )?;

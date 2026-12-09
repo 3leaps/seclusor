@@ -260,6 +260,7 @@ pub fn detect_format(input: &[u8]) -> Result<StorageCodec> {
 
 /// Encrypt an entire secrets document as bundle ciphertext.
 pub fn encrypt_bundle(secrets: &SecretsFile, recipients: &[Recipient]) -> Result<Vec<u8>> {
+    ensure_document_targets(recipients)?;
     let plaintext = serialize_canonical_json(secrets)?;
     Ok(seclusor_crypto::encrypt(&plaintext, recipients)?)
 }
@@ -342,9 +343,18 @@ pub fn encrypt_inline(secrets: &SecretsFile, recipients: &[Recipient]) -> Result
 }
 
 fn ensure_nonempty_recipients(recipients: &[Recipient]) -> Result<()> {
+    ensure_document_targets(recipients)
+}
+
+/// Recipient checks shared by every document encryption entry point: the set
+/// is non-empty and holds no key kind that documents do not support.
+pub(crate) fn ensure_document_targets(recipients: &[Recipient]) -> Result<()> {
     if recipients.is_empty() {
         return Err(CodecError::EmptyRecipientSet);
     }
+    seclusor_core::validate::ensure_document_target_recipients(
+        recipients.iter().map(ToString::to_string),
+    )?;
     Ok(())
 }
 
@@ -477,6 +487,7 @@ pub fn convert_bundle_to_inline(
     identities: &[Identity],
     recipients: &[Recipient],
 ) -> Result<SecretsFile> {
+    ensure_nonempty_recipients(recipients)?;
     let plaintext = decrypt_bundle(bundle_ciphertext, identities)?;
     encrypt_inline(&plaintext, recipients)
 }
@@ -487,6 +498,7 @@ pub fn convert_bundle_to_inline_with_passphrase(
     decrypt_passphrase: &str,
     recipients: &[Recipient],
 ) -> Result<SecretsFile> {
+    ensure_nonempty_recipients(recipients)?;
     let plaintext = decrypt_bundle_with_passphrase(bundle_ciphertext, decrypt_passphrase)?;
     encrypt_inline(&plaintext, recipients)
 }
@@ -918,6 +930,81 @@ mod tests {
         let ciphertext = encrypt_bundle(&secrets, &[recipient]).expect("encrypt should succeed");
         let decrypted = decrypt_bundle(&ciphertext, &[identity]).expect("decrypt should succeed");
         assert_eq!(decrypted, secrets);
+    }
+
+    fn hybrid_recipient() -> Recipient {
+        Identity::generate(seclusor_crypto::RecipientKind::Hybrid).to_public()
+    }
+
+    fn assert_hybrid_target_refused(result: Result<impl std::fmt::Debug>) {
+        let err = result.expect_err("hybrid document target must be refused");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, CodecError::Core(_)) && msg.contains("hybrid post-quantum key"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn document_encryption_refuses_hybrid_targets_without_metadata() {
+        // v1.0.0 document with no recipients metadata: the target set alone decides.
+        let secrets = fixture_secrets();
+        assert!(secrets.recipients.is_none());
+        let targets = [fixture_recipient(), hybrid_recipient()];
+
+        assert_hybrid_target_refused(encrypt_bundle(&secrets, &targets));
+        assert_hybrid_target_refused(encrypt_bundle(&secrets, &targets[1..]));
+        assert_hybrid_target_refused(encrypt_inline(&secrets, &targets[1..]));
+
+        // Conversions refuse before decrypting: an identity or passphrase that
+        // cannot decrypt the source still yields the target refusal.
+        let stranger = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let bundle = encrypt_bundle(&secrets, &targets[..1]).expect("classic bundle");
+        assert_hybrid_target_refused(convert_bundle_to_inline(
+            &bundle,
+            std::slice::from_ref(&stranger),
+            &targets[1..],
+        ));
+        assert_hybrid_target_refused(convert_bundle_to_inline_with_passphrase(
+            &bundle,
+            "not-the-passphrase",
+            &targets[1..],
+        ));
+        let inline = encrypt_inline(&secrets, &targets[..1]).expect("classic inline");
+        assert_hybrid_target_refused(convert_inline_to_bundle(
+            &inline,
+            std::slice::from_ref(&stranger),
+            &targets[1..],
+        ));
+        assert_hybrid_target_refused(convert_inline_to_bundle_with_passphrase(
+            &inline,
+            "not-the-passphrase",
+            &targets[1..],
+        ));
+    }
+
+    #[test]
+    fn bundle_file_refusal_leaves_destination_untouched() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let existing = dir.path().join("existing.age");
+        std::fs::write(&existing, b"previous contents").expect("seed");
+        assert_hybrid_target_refused(encrypt_bundle_to_file(
+            &fixture_secrets(),
+            &[hybrid_recipient()],
+            &existing,
+        ));
+        assert_eq!(
+            std::fs::read(&existing).expect("read"),
+            b"previous contents"
+        );
+
+        let fresh = dir.path().join("fresh.age");
+        assert_hybrid_target_refused(encrypt_bundle_to_file(
+            &fixture_secrets(),
+            &[hybrid_recipient()],
+            &fresh,
+        ));
+        assert!(!fresh.exists());
     }
 
     #[test]
