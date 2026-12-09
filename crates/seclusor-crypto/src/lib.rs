@@ -202,7 +202,11 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
         .map_err(|_| CryptoError::EncryptionFailed)?;
     writer.finish().map_err(|_| CryptoError::EncryptionFailed)?;
     // Never return a file that decryption would refuse.
-    ensure_header_within_limits(&ciphertext, CryptoError::EncryptionFailed)?;
+    ensure_header_within_limits(
+        &ciphertext,
+        HeaderInput::Binary,
+        CryptoError::EncryptionFailed,
+    )?;
 
     Ok(ciphertext)
 }
@@ -249,7 +253,11 @@ pub fn decrypt_zeroizing(ciphertext: &[u8], identities: &[Identity]) -> Result<Z
 /// decoded via [`age::armor::ArmoredReader`] (which also passes through binary
 /// age bytes), matching the repository’s other armored-age call sites.
 pub fn is_scrypt_ciphertext(ciphertext: &[u8]) -> Result<bool> {
-    ensure_header_within_limits(ciphertext, CryptoError::InvalidCiphertext)?;
+    ensure_header_within_limits(
+        ciphertext,
+        HeaderInput::ArmoredOrBinary,
+        CryptoError::InvalidCiphertext,
+    )?;
     let reader = age::armor::ArmoredReader::new(ciphertext);
     let decryptor =
         age::Decryptor::new_buffered(reader).map_err(|_| CryptoError::InvalidCiphertext)?;
@@ -270,69 +278,106 @@ pub const MAX_HEADER_LINES: usize = 512;
 /// plus room for grease stanzas.
 pub const MAX_HEADER_STANZAS: usize = 72;
 
+/// How [`ensure_header_within_limits`] reads its input.
+#[derive(Clone, Copy)]
+enum HeaderInput {
+    /// Binary age only (the caller hands the bytes to age as they are).
+    Binary,
+    /// ASCII-armored or binary age (the caller decodes with `ArmoredReader`).
+    ArmoredOrBinary,
+}
+
+/// Most raw input the header check reads: the armored encoding of
+/// [`MAX_HEADER_BYTES`] + 1 bytes (begin marker, then 48 bytes per 64-column
+/// line with CRLF).
+const MAX_HEADER_RAW_BYTES: usize = 36 + (MAX_HEADER_BYTES / 48 + 1) * 66;
+
 /// Refuse an age header larger than seclusor parses, in one linear pass
 /// before the header is handed to the age parser.
 ///
-/// Reads at most [`MAX_HEADER_BYTES`] + 1 bytes of the (de-armored) input.
+/// Reads at most [`MAX_HEADER_RAW_BYTES`] of raw input, decodes at most
+/// [`MAX_HEADER_BYTES`] + 1 bytes from it, and stops at the end of the header.
 /// The header ends at a MAC line of exactly `--- ` and 43 base64 characters;
 /// a line that starts with `---` but is not such a line is refused as
-/// `malformed`, since the age parser would read past it. Input that ends
-/// before the header does is left to the parser, which reports it.
-fn ensure_header_within_limits(ciphertext: &[u8], malformed: CryptoError) -> Result<()> {
+/// `malformed`, since the age parser would read past it. A header that has not
+/// ended within the raw limit is refused. Input that ends before the header
+/// does is left to the parser, which reports it.
+fn ensure_header_within_limits(
+    ciphertext: &[u8],
+    input: HeaderInput,
+    malformed: CryptoError,
+) -> Result<()> {
     const MAC_LINE_PREFIX: &[u8] = b"--- ";
     const ENCODED_MAC_LENGTH: usize = 43;
-    let reader = age::armor::ArmoredReader::new(ciphertext);
-    let mut header = Vec::new();
-    // On malformed armor, `header` keeps what was decoded before the error;
-    // the age parser reads the same prefix, so it is checked all the same.
-    // The error itself is reported by the parser that runs next.
-    let _ = reader
-        .take(MAX_HEADER_BYTES as u64 + 1)
-        .read_to_end(&mut header);
-    let too_many_bytes = CryptoError::HeaderTooLarge {
+    let raw_truncated = ciphertext.len() > MAX_HEADER_RAW_BYTES;
+    let raw = &ciphertext[..ciphertext.len().min(MAX_HEADER_RAW_BYTES)];
+    let mut reader: Box<dyn Read + '_> = match input {
+        HeaderInput::Binary => Box::new(raw),
+        HeaderInput::ArmoredOrBinary => Box::new(age::armor::ArmoredReader::new(raw)),
+    };
+    let too_many_bytes = || CryptoError::HeaderTooLarge {
         limit: "bytes",
         max: MAX_HEADER_BYTES,
     };
+    let mut header = Vec::new();
+    let mut chunk = [0u8; 4096];
     let mut lines = 0usize;
     let mut stanzas = 0usize;
+    // Bytes of complete lines accepted so far, and how far past them the
+    // search for the next line end has already looked.
     let mut consumed = 0usize;
+    let mut searched = 0usize;
     loop {
-        let rest = &header[consumed..];
-        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
-            // No complete header within the budget.
-            return if header.len() > MAX_HEADER_BYTES {
-                Err(too_many_bytes)
-            } else {
-                Ok(())
-            };
-        };
-        let line = &rest[..end];
-        consumed += end + 1;
-        if consumed > MAX_HEADER_BYTES {
-            return Err(too_many_bytes);
-        }
-        lines += 1;
-        if lines > MAX_HEADER_LINES {
-            return Err(CryptoError::HeaderTooLarge {
-                limit: "lines",
-                max: MAX_HEADER_LINES,
-            });
-        }
-        if line.starts_with(b"---") {
-            let mac = line.strip_prefix(MAC_LINE_PREFIX).unwrap_or_default();
-            let well_formed = mac.len() == ENCODED_MAC_LENGTH
-                && mac
-                    .iter()
-                    .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
-            return if well_formed { Ok(()) } else { Err(malformed) };
-        }
-        if line.starts_with(b"-> ") {
-            stanzas += 1;
-            if stanzas > MAX_HEADER_STANZAS {
+        while let Some(offset) = header[searched..].iter().position(|&b| b == b'\n') {
+            let end = searched + offset;
+            let line = &header[consumed..end];
+            if end + 1 > MAX_HEADER_BYTES {
+                return Err(too_many_bytes());
+            }
+            lines += 1;
+            if lines > MAX_HEADER_LINES {
                 return Err(CryptoError::HeaderTooLarge {
-                    limit: "recipient stanzas",
-                    max: MAX_HEADER_STANZAS,
+                    limit: "lines",
+                    max: MAX_HEADER_LINES,
                 });
+            }
+            if line.starts_with(b"---") {
+                let mac = line.strip_prefix(MAC_LINE_PREFIX).unwrap_or_default();
+                let well_formed = mac.len() == ENCODED_MAC_LENGTH
+                    && mac
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+                return if well_formed { Ok(()) } else { Err(malformed) };
+            }
+            if line.starts_with(b"-> ") {
+                stanzas += 1;
+                if stanzas > MAX_HEADER_STANZAS {
+                    return Err(CryptoError::HeaderTooLarge {
+                        limit: "recipient stanzas",
+                        max: MAX_HEADER_STANZAS,
+                    });
+                }
+            }
+            consumed = end + 1;
+            searched = consumed;
+        }
+        searched = header.len();
+        if header.len() > MAX_HEADER_BYTES {
+            return Err(too_many_bytes());
+        }
+        let want = (MAX_HEADER_BYTES + 1 - header.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(n) if n > 0 => header.extend_from_slice(&chunk[..n]),
+            // End of input or malformed armor before the header ended. The
+            // age parser reads the same prefix, which is within the limits,
+            // and reports the error, unless the input goes on past the raw
+            // limit.
+            _ => {
+                return if raw_truncated {
+                    Err(too_many_bytes())
+                } else {
+                    Ok(())
+                };
             }
         }
     }
@@ -487,7 +532,8 @@ pub fn encrypt_with_passphrase(plaintext: &[u8], passphrase: &str) -> Result<Vec
 /// Decrypt ciphertext using a human passphrase (scrypt mode).
 ///
 /// Data that asks for an scrypt work factor above the accepted maximum is
-/// refused with [`CryptoError::ScryptWorkFactorTooHigh`].
+/// refused with [`CryptoError::ScryptWorkFactorTooHigh`], and a header over
+/// the limits with [`CryptoError::HeaderTooLarge`].
 pub fn decrypt_with_passphrase(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     decrypt_with_passphrase_max(ciphertext, passphrase, SCRYPT_MAX_WORK_FACTOR)
 }
@@ -497,7 +543,11 @@ fn decrypt_with_passphrase_max(
     passphrase: &str,
     max_work_factor: u8,
 ) -> Result<Vec<u8>> {
-    ensure_header_within_limits(ciphertext, CryptoError::InvalidCiphertext)?;
+    ensure_header_within_limits(
+        ciphertext,
+        HeaderInput::Binary,
+        CryptoError::InvalidCiphertext,
+    )?;
     let decryptor =
         age::Decryptor::new_buffered(ciphertext).map_err(|_| CryptoError::InvalidCiphertext)?;
     let passphrase_identity =
@@ -549,9 +599,9 @@ pub fn encrypt_with_passphrase_armored_into(
 ///
 /// The buffer never grows, so no plaintext is left behind in abandoned
 /// allocations. Plaintext that fills the buffer is refused
-/// (`SizeLimitExceeded`), and a work factor above the accepted maximum is
-/// refused (`ScryptWorkFactorTooHigh`); every other failure is
-/// `DecryptionFailed`.
+/// (`SizeLimitExceeded`), a work factor above the accepted maximum is
+/// refused (`ScryptWorkFactorTooHigh`), and a header over the limits is
+/// refused (`HeaderTooLarge`); every other failure is `DecryptionFailed`.
 pub fn decrypt_armored_with_passphrase_bounded(
     armored: &[u8],
     passphrase: &SecretString,
@@ -571,7 +621,11 @@ fn decrypt_armored_with_passphrase_bounded_max(
     capacity: usize,
     max_work_factor: u8,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    ensure_header_within_limits(armored, CryptoError::DecryptionFailed)?;
+    ensure_header_within_limits(
+        armored,
+        HeaderInput::ArmoredOrBinary,
+        CryptoError::DecryptionFailed,
+    )?;
     let armored_reader = age::armor::ArmoredReader::new(armored);
     let decryptor =
         age::Decryptor::new_buffered(armored_reader).map_err(|_| CryptoError::DecryptionFailed)?;
@@ -666,7 +720,11 @@ fn decrypt_with_limit_zeroizing(
         return Err(CryptoError::MissingIdentities);
     }
 
-    ensure_header_within_limits(ciphertext, CryptoError::DecryptionFailed)?;
+    ensure_header_within_limits(
+        ciphertext,
+        HeaderInput::ArmoredOrBinary,
+        CryptoError::DecryptionFailed,
+    )?;
     let armored_reader = age::armor::ArmoredReader::new(ciphertext);
     let decryptor =
         age::Decryptor::new_buffered(armored_reader).map_err(|_| CryptoError::DecryptionFailed)?;
@@ -1255,7 +1313,11 @@ mod tests {
                 file.extend_from_slice(b"-> X25519 AAAA\nAAAA\n");
             }
             assert!(matches!(
-                ensure_header_within_limits(&file, CryptoError::InvalidCiphertext),
+                ensure_header_within_limits(
+                    &file,
+                    HeaderInput::ArmoredOrBinary,
+                    CryptoError::InvalidCiphertext
+                ),
                 Err(CryptoError::InvalidCiphertext)
             ));
             assert!(matches!(
@@ -1283,14 +1345,23 @@ mod tests {
         at_limit.push(b'\n');
         at_limit.extend_from_slice(WELL_FORMED_MAC_LINE);
         assert_eq!(at_limit.len(), MAX_HEADER_BYTES);
-        assert!(ensure_header_within_limits(&at_limit, CryptoError::DecryptionFailed).is_ok());
+        assert!(ensure_header_within_limits(
+            &at_limit,
+            HeaderInput::ArmoredOrBinary,
+            CryptoError::DecryptionFailed
+        )
+        .is_ok());
         // One byte longer: refused.
         file.extend(std::iter::repeat_n(b'A', body));
         file.push(b'\n');
         file.extend_from_slice(WELL_FORMED_MAC_LINE);
         assert_eq!(file.len(), MAX_HEADER_BYTES + 1);
         assert_header_too_large(
-            ensure_header_within_limits(&file, CryptoError::DecryptionFailed),
+            ensure_header_within_limits(
+                &file,
+                HeaderInput::ArmoredOrBinary,
+                CryptoError::DecryptionFailed,
+            ),
             "bytes",
         );
     }
@@ -1306,7 +1377,12 @@ mod tests {
                 if actual == MAX_RECIPIENTS + 1 && max == MAX_RECIPIENTS
         ));
         let ct = encrypt(b"x", &recipients[..MAX_RECIPIENTS]).expect("encrypt at the maximum");
-        assert!(ensure_header_within_limits(&ct, CryptoError::DecryptionFailed).is_ok());
+        assert!(ensure_header_within_limits(
+            &ct,
+            HeaderInput::Binary,
+            CryptoError::DecryptionFailed
+        )
+        .is_ok());
     }
 
     fn assert_header_too_large(result: Result<impl std::fmt::Debug>, want: &str) {
