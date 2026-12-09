@@ -339,6 +339,17 @@ if selected "$name"; then
     check_result "$name" 1 "$rc" "target/deprecation-check/probe.rs"
 fi
 
+# A git work tree that git refuses, with an ignored link under bin/.
+name="git work tree that git does not accept"
+if selected "$name"; then
+    ws="$(fresh_copy)"
+    (cd "$ws" && git init -q)
+    mkdir -p "$ws/bin"
+    ln -s ../Cargo.toml "$ws/bin/probe"
+    printf 'not a ref\n' >"$ws/.git/HEAD"
+    run_case "$name" 2 "$ws" "git does not accept"
+fi
+
 # Host units: build scripts and proc-macro crates.
 ws="$(fresh_copy)"
 printf '#[deprecated]\nfn _old_probe() {}\n#[allow(deprecated)]\nfn main() { _old_probe() }\n' \

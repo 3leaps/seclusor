@@ -112,14 +112,14 @@ def repository_files(root, target_dir):
     """The files a commit can carry: (real paths of regular files, symbolic links).
 
     In a git work tree: tracked files plus untracked files that are not
-    ignored. Elsewhere (a scratch copy): every file except VCS data and the
-    check's own build output. Symbolic links are returned separately (as
-    paths relative to the root) and are not followed.
+    ignored. Elsewhere (a scratch copy without .git): every file except VCS
+    data and the check's own build output. Symbolic links are returned
+    separately (as paths relative to the root) and are not followed.
     """
     proc = subprocess.run(
         ["git", "-C", root, "rev-parse", "--show-toplevel"],
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         check=False,
     )
@@ -149,6 +149,9 @@ def repository_files(root, target_dir):
         links = sorted(n for n in names if os.path.islink(os.path.join(root, n)))
         paths = (os.path.join(root, n) for n in names if n not in links)
         return sorted({os.path.realpath(p) for p in paths if os.path.isfile(p)}), links
+    if os.path.lexists(os.path.join(root, ".git")):
+        detail = proc.stderr.strip() or f"work tree is {proc.stdout.strip()}"
+        raise CannotRun(f"git does not accept {root} as a work tree: {detail}")
     found = set()
     links = []
     for dirpath, dirnames, filenames in os.walk(root):

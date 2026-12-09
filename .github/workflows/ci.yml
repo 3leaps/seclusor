@@ -27,6 +27,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      - name: Trust the checkout for git
+        shell: bash
+        # The container runs as root; the checkout belongs to the runner user.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # v1
         with:
