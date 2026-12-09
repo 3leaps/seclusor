@@ -582,6 +582,9 @@ fn classify_blob_ciphertext_header(ciphertext: &[u8]) -> CliResult<usize> {
             ));
         }
         Ok(false) => {}
+        Err(err @ seclusor_crypto::CryptoError::HeaderTooLarge { .. }) => {
+            return Err(CliError::Crypto(err));
+        }
         Err(_) => {
             return Err(CliError::Message(
                 "input is not a valid age ciphertext blob".to_string(),
@@ -11506,6 +11509,34 @@ mod tests {
             assert!(sum_obj[*k].is_u64(), "summary.{k} must be non-negative int");
         }
         assert_eq!(sum_obj.len(), sum_req.len());
+    }
+
+    #[test]
+    fn blob_verify_refuses_an_oversized_age_header_before_parsing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (id_path, _) = blob_fixture_identity_and_recipient(dir.path());
+        let mut data = b"age-encryption.org/v1\n".to_vec();
+        for _ in 0..=seclusor_crypto::MAX_HEADER_STANZAS {
+            data.extend_from_slice(b"-> X25519 AAAA\nAAAA\n");
+        }
+        data.extend_from_slice(b"--- AAAA\n");
+        let blob = dir.path().join("long-header.age");
+        fs::write(&blob, &data).expect("write blob");
+        let err = handle_blob_verify(BlobVerifyArgs {
+            input: blob,
+            allow_large: false,
+            identities: IdentityArgs {
+                identity_files: vec![id_path],
+                identity_public_key: None,
+            },
+            passphrase: PassphraseArgs::default(),
+        })
+        .expect_err("oversized header must be refused");
+        assert!(
+            err.to_string()
+                .contains("age header exceeds the limit of 72 recipient stanzas"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -89,6 +89,11 @@ pub enum CryptoError {
     )]
     ScryptWorkFactorTooHigh { required: u8, max: u8 },
 
+    /// An age header exceeded seclusor's parsing limits. Refused before the
+    /// header is parsed or any identity or passphrase is tried.
+    #[error("age header exceeds the limit of {max} {limit}")]
+    HeaderTooLarge { limit: &'static str, max: usize },
+
     /// Ciphertext was malformed or not an age payload.
     #[error("invalid ciphertext")]
     InvalidCiphertext,

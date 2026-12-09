@@ -317,9 +317,8 @@ fn decrypt_protected_identity_bytes(
         raw_bytes.len(),
     )
     .map_err(|err| match err {
-        err @ seclusor_crypto::CryptoError::ScryptWorkFactorTooHigh { .. } => {
-            KeyringError::Crypto(err)
-        }
+        err @ (seclusor_crypto::CryptoError::ScryptWorkFactorTooHigh { .. }
+        | seclusor_crypto::CryptoError::HeaderTooLarge { .. }) => KeyringError::Crypto(err),
         _ => KeyringError::ProtectedIdentityDecryptFailed,
     })?;
 

@@ -276,7 +276,7 @@ Seclusor uses [age](https://age-encryption.org/) (ADR-0002):
 - **X25519** key exchange for multi-recipient encryption
 - **ChaCha20-Poly1305** authenticated encryption
 - **scrypt** passphrase-based encryption for ad-hoc sharing
-- **16 MiB** decrypt size limit, **1 MiB** inline value limit
+- **16 MiB** decrypt size limit, **1 MiB** inline value limit, **128 KiB** age header limit
 
 ### Signing
 

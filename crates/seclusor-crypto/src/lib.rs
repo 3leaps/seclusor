@@ -238,10 +238,74 @@ pub fn decrypt_zeroizing(ciphertext: &[u8], identities: &[Identity]) -> Result<Z
 /// decoded via [`age::armor::ArmoredReader`] (which also passes through binary
 /// age bytes), matching the repository’s other armored-age call sites.
 pub fn is_scrypt_ciphertext(ciphertext: &[u8]) -> Result<bool> {
+    ensure_header_within_limits(ciphertext)?;
     let reader = age::armor::ArmoredReader::new(ciphertext);
     let decryptor =
         age::Decryptor::new_buffered(reader).map_err(|_| CryptoError::InvalidCiphertext)?;
     Ok(decryptor.is_scrypt())
+}
+
+/// Largest age header seclusor parses, in bytes (after removing ASCII armor).
+/// A header for 64 hybrid recipients is about 100 KB.
+pub const MAX_HEADER_BYTES: usize = 128 * 1024;
+/// Most header lines seclusor parses. A header for 64 hybrid recipients has
+/// about 130.
+pub const MAX_HEADER_LINES: usize = 512;
+/// Most recipient stanzas (grease included) seclusor parses: 64 recipients
+/// plus room for grease stanzas.
+pub const MAX_HEADER_STANZAS: usize = 72;
+
+/// Refuse an age header larger than seclusor parses, in one linear pass
+/// before the header is handed to the age parser.
+///
+/// Reads at most [`MAX_HEADER_BYTES`] + 1 bytes of the (de-armored) input.
+/// Input that is not an age file is left to the parser, which reports it.
+fn ensure_header_within_limits(ciphertext: &[u8]) -> Result<()> {
+    let reader = age::armor::ArmoredReader::new(ciphertext);
+    let mut header = Vec::new();
+    // On malformed armor, `header` keeps what was decoded before the error;
+    // the age parser reads the same prefix, so it is checked all the same.
+    // The error itself is reported by the parser that runs next.
+    let _ = reader
+        .take(MAX_HEADER_BYTES as u64 + 1)
+        .read_to_end(&mut header);
+    let mut lines = 0usize;
+    let mut stanzas = 0usize;
+    let mut rest = header.as_slice();
+    loop {
+        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
+            // No complete header within the budget.
+            return if header.len() > MAX_HEADER_BYTES {
+                Err(CryptoError::HeaderTooLarge {
+                    limit: "bytes",
+                    max: MAX_HEADER_BYTES,
+                })
+            } else {
+                Ok(())
+            };
+        };
+        let line = &rest[..end];
+        rest = &rest[end + 1..];
+        lines += 1;
+        if line.starts_with(b"---") {
+            return Ok(());
+        }
+        if lines > MAX_HEADER_LINES {
+            return Err(CryptoError::HeaderTooLarge {
+                limit: "lines",
+                max: MAX_HEADER_LINES,
+            });
+        }
+        if line.starts_with(b"-> ") {
+            stanzas += 1;
+            if stanzas > MAX_HEADER_STANZAS {
+                return Err(CryptoError::HeaderTooLarge {
+                    limit: "recipient stanzas",
+                    max: MAX_HEADER_STANZAS,
+                });
+            }
+        }
+    }
 }
 
 /// Recipient stanzas in an age header, counted by kind.
@@ -403,6 +467,7 @@ fn decrypt_with_passphrase_max(
     passphrase: &str,
     max_work_factor: u8,
 ) -> Result<Vec<u8>> {
+    ensure_header_within_limits(ciphertext)?;
     let decryptor =
         age::Decryptor::new_buffered(ciphertext).map_err(|_| CryptoError::InvalidCiphertext)?;
     let passphrase_identity =
@@ -476,6 +541,7 @@ fn decrypt_armored_with_passphrase_bounded_max(
     capacity: usize,
     max_work_factor: u8,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    ensure_header_within_limits(armored)?;
     let armored_reader = age::armor::ArmoredReader::new(armored);
     let decryptor =
         age::Decryptor::new_buffered(armored_reader).map_err(|_| CryptoError::DecryptionFailed)?;
@@ -570,6 +636,7 @@ fn decrypt_with_limit_zeroizing(
         return Err(CryptoError::MissingIdentities);
     }
 
+    ensure_header_within_limits(ciphertext)?;
     let armored_reader = age::armor::ArmoredReader::new(ciphertext);
     let decryptor =
         age::Decryptor::new_buffered(armored_reader).map_err(|_| CryptoError::DecryptionFailed)?;
@@ -1119,6 +1186,84 @@ mod tests {
         let mut out = rewritten.into_bytes();
         out.extend_from_slice(&ciphertext[text_end..]);
         out
+    }
+
+    /// An age file whose header holds `stanzas` stanzas, each with
+    /// `body_lines` body lines of `body_len` characters, then a MAC line and
+    /// a short payload. The header is well-formed enough to reach the parser.
+    fn crafted_header_file(stanzas: usize, body_lines: usize, body_len: usize) -> Vec<u8> {
+        let mut out = b"age-encryption.org/v1\n".to_vec();
+        for _ in 0..stanzas {
+            out.extend_from_slice(b"-> X25519 AAAA\n");
+            for _ in 0..body_lines {
+                out.extend(std::iter::repeat_n(b'A', body_len));
+                out.push(b'\n');
+            }
+        }
+        out.extend_from_slice(b"--- AAAA\n");
+        out.extend_from_slice(&[0u8; 32]);
+        out
+    }
+
+    fn assert_header_too_large(result: Result<impl std::fmt::Debug>, want: &str) {
+        match result {
+            Err(CryptoError::HeaderTooLarge { limit, .. }) => assert_eq!(limit, want),
+            other => panic!("expected HeaderTooLarge({want}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_headers_are_refused_before_parsing_on_every_decrypt_path() {
+        let identity = Identity::generate(RecipientKind::Classic);
+        let cases = [
+            // Many short lines within the byte limit.
+            (crafted_header_file(1, MAX_HEADER_LINES + 1, 1), "lines"),
+            // Too many stanzas within the line and byte limits.
+            (
+                crafted_header_file(MAX_HEADER_STANZAS + 1, 0, 0),
+                "recipient stanzas",
+            ),
+            // Few long lines over the byte limit.
+            (crafted_header_file(1, 2, MAX_HEADER_BYTES / 2 + 1), "bytes"),
+        ];
+        for (file, want) in &cases {
+            for input in [file.clone(), armor(file)] {
+                assert_header_too_large(is_scrypt_ciphertext(&input), want);
+                assert_header_too_large(decrypt(&input, std::slice::from_ref(&identity)), want);
+                assert_header_too_large(
+                    decrypt_armored_with_passphrase_bounded(
+                        &input,
+                        &SecretString::from("unused".to_owned()),
+                        input.len(),
+                    ),
+                    want,
+                );
+            }
+            assert_header_too_large(decrypt_with_passphrase(file, "unused"), want);
+        }
+    }
+
+    #[test]
+    fn headers_at_the_recipient_maximum_are_within_the_limits() {
+        let identities: Vec<Identity> = (0..64)
+            .map(|_| Identity::generate(RecipientKind::Hybrid))
+            .collect();
+        let recipients: Vec<Recipient> = identities.iter().map(Identity::to_public).collect();
+        let ct = encrypt(b"limit", &recipients).expect("encrypt to 64 hybrid recipients");
+        for input in [ct.clone(), armor(&ct)] {
+            assert_eq!(
+                decrypt(&input, &identities[63..]).expect("decrypt"),
+                b"limit"
+            );
+            assert!(!is_scrypt_ciphertext(&input).expect("classify"));
+        }
+        // A header exactly at the line limit is still parsed (and then
+        // rejected by age as malformed, not by the limit).
+        let at_limit = crafted_header_file(1, MAX_HEADER_LINES - 3, 1);
+        assert!(!matches!(
+            decrypt(&at_limit, std::slice::from_ref(&identities[0])),
+            Err(CryptoError::HeaderTooLarge { .. })
+        ));
     }
 
     fn armor(binary: &[u8]) -> Vec<u8> {
