@@ -1,0 +1,2 @@
+# Test-only identity for the mixed-recipients fixture. Never use for real data.
+AGE-SECRET-KEY-1T08PAEH0EDJ8780WVUSFTMVYS3A2KKVRH2MTXV8GLA2VEMSZUG5SUZECE0

@@ -76,9 +76,10 @@ seclusor secrets blob rekey \
 
 - **Recipient comparison**: Blobs do not store recipient metadata inside the
   file. Pass `--prior-recipient` or `--prior-recipient-file` to assert the
-  current set; `blob rekey` checks the asserted count against the age header
-  stanza count and verifies that the opening identity is in the asserted prior
-  set (it cannot detect same-count recipient swaps in the age header). If no
+  current set; `blob rekey` checks the asserted classic and hybrid counts
+  against the age header stanzas of each kind and verifies that the opening
+  identity is in the asserted prior set (it cannot detect same-count recipient
+  swaps in the age header). If no
   `--prior-recipient*` is supplied, `--allow-recipient-mismatch` is required to
   accept indeterminate comparison.
 - **Self-lockout protection**: Before replacing the target file, `blob rekey`

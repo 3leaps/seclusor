@@ -62,6 +62,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   and identities, and `secrets blob rekey` and `secrets blob rekey-batch` can
   rekey blobs to hybrid recipients. Commands refuse a target recipient set that
   mixes classic and hybrid keys when they resolve it.
+- `secrets blob verify`, `secrets blob rekey` and `secrets blob rekey-batch`
+  read blobs with hybrid recipient stanzas, including a header holding both
+  kinds, which a rekey to a single-kind set replaces. The
+  `--prior-recipient*` count check compares classic and hybrid stanzas
+  separately.
 
 ### Changed
 
