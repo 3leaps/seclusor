@@ -96,6 +96,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `encrypt_with_passphrase_armored_into` and
   `decrypt_armored_with_passphrase_bounded`. File formats and the FFI, Go and
   TypeScript function signatures are unchanged.
+- Age-encrypted signing-key files may be up to 256 KiB (previously 64 KiB),
+  which holds 64 hybrid recipients. `keys signing generate` and
+  `seclusor_sign::generate_signing_key_file` refuse to write a larger file,
+  with `SignError::SigningKeyFileTooLarge`.
 - **Breaking (Rust API):** `seclusor_keyring::generate_identity`,
   `generate_identity_file` and `generate_identity_file_with_passphrase` take a
   `RecipientKind` and generate a classic or hybrid identity accordingly.
