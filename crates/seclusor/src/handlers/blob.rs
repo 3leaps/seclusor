@@ -10120,7 +10120,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (id1_path, r1) = blob_fixture_identity_and_recipient(dir.path());
         let id2_path = dir.path().join("blob-identity2.txt");
-        let gen2 = seclusor_keyring::generate_identity_file(&id2_path).expect("gen2");
+        let gen2 = seclusor_keyring::generate_identity_file(
+            &id2_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen2");
         let r2: seclusor_keyring::Recipient = gen2.recipient.parse().expect("parse r2");
 
         let input = dir.path().join("shared.txt");
@@ -10177,7 +10181,11 @@ mod tests {
         let (_, recipient) = blob_fixture_identity_and_recipient(dir.path());
 
         let wrong_id_path = dir.path().join("wrong-identity.txt");
-        seclusor_keyring::generate_identity_file(&wrong_id_path).expect("gen wrong");
+        seclusor_keyring::generate_identity_file(
+            &wrong_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen wrong");
 
         let input = dir.path().join("target.txt");
         fs::write(&input, "secret data").expect("write");
@@ -10613,9 +10621,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let keep_id_path = dir.path().join("keep-identity.txt");
-        let keep_gen = seclusor_keyring::generate_identity_file(&keep_id_path).expect("gen keep");
+        let keep_gen = seclusor_keyring::generate_identity_file(
+            &keep_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen keep");
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let blob_path = dir.path().join("pack.age");
         let initial_ct = seclusor_crypto::encrypt(
@@ -10729,9 +10745,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let other_id_path = dir.path().join("other-identity.txt");
-        let other_gen = seclusor_keyring::generate_identity_file(&other_id_path).expect("gen");
+        let other_gen = seclusor_keyring::generate_identity_file(
+            &other_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen");
         let third_id_path = dir.path().join("third-identity.txt");
-        let third_gen = seclusor_keyring::generate_identity_file(&third_id_path).expect("gen3");
+        let third_gen = seclusor_keyring::generate_identity_file(
+            &third_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen3");
 
         let blob_path = dir.path().join("pack.age");
         let ct = seclusor_crypto::encrypt(
@@ -10872,7 +10896,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let blob_path = dir.path().join("pack.age");
         let ct = seclusor_crypto::encrypt(b"payload", std::slice::from_ref(&old_r)).expect("enc");
@@ -10911,9 +10939,12 @@ mod tests {
         // Passphrase-protected verify identity refuses with actionable remedy.
         let protected_verify_path = dir.path().join("protected-verify.txt");
         let pp = secrecy::SecretString::from("test-passphrase-123".to_owned());
-        let prot_gen =
-            seclusor_keyring::generate_identity_file_with_passphrase(&protected_verify_path, &pp)
-                .expect("gen protected");
+        let prot_gen = seclusor_keyring::generate_identity_file_with_passphrase(
+            &protected_verify_path,
+            &pp,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen protected");
         let err_prot = handle_blob_rekey_with_policy(
             BlobRekeyArgs {
                 input: blob_path.clone(),
@@ -11800,10 +11831,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let other_id_path = dir.path().join("other-identity.txt");
-        let other_gen = seclusor_keyring::generate_identity_file(&other_id_path).expect("gen");
+        let other_gen = seclusor_keyring::generate_identity_file(
+            &other_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen");
         let other_r: seclusor_crypto::Recipient = other_gen.recipient.parse().expect("parse");
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let packs_dir = dir.path().join("packs");
         fs::create_dir_all(&packs_dir).expect("mkdir packs");
@@ -11907,10 +11946,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let other_id_path = dir.path().join("other-identity.txt");
-        let other_gen = seclusor_keyring::generate_identity_file(&other_id_path).expect("gen");
+        let other_gen = seclusor_keyring::generate_identity_file(
+            &other_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen");
         let other_r: seclusor_crypto::Recipient = other_gen.recipient.parse().expect("parse");
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let packs_dir = dir.path().join("packs");
         fs::create_dir_all(&packs_dir).expect("mkdir packs");
@@ -13004,7 +13051,11 @@ mod tests {
         // Disallow --state with --allow-self-lockout when no target-set verification identity
         // is provided, and reject a journal authenticated only by a retired source key.
         let rotated_id_path = dir.path().join("rotated-target-id.txt");
-        let rotated_gen = seclusor_keyring::generate_identity_file(&rotated_id_path).unwrap();
+        let rotated_gen = seclusor_keyring::generate_identity_file(
+            &rotated_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .unwrap();
         let err_lockout_state = handle_blob_rekey_batch(BlobRekeyBatchArgs {
             files: vec![blob_path.clone()],
             dir: None,

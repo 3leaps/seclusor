@@ -96,6 +96,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `encrypt_with_passphrase_armored_into` and
   `decrypt_armored_with_passphrase_bounded`. File formats and the FFI, Go and
   TypeScript function signatures are unchanged.
+- **Breaking (Rust API):** `seclusor_keyring::generate_identity`,
+  `generate_identity_file` and `generate_identity_file_with_passphrase` take a
+  `RecipientKind` and generate a classic or hybrid identity accordingly.
 - Passphrase encryption (protected identity files and passphrase bundles) uses
   a fixed scrypt work factor of 18 instead of one timed on the local machine,
   and decryption accepts work factors up to 22 regardless of machine speed or

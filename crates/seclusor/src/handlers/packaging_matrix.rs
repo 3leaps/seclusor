@@ -92,9 +92,12 @@ mod tests {
         })
         .expect("recipient-file equality");
 
-        let other = seclusor_keyring::generate_identity_file(dir.path().join("other.txt"))
-            .expect("other")
-            .recipient;
+        let other = seclusor_keyring::generate_identity_file(
+            dir.path().join("other.txt"),
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("other")
+        .recipient;
         write_recipient_file(&rfile, &[other.as_str()]);
         let before = fs::read(&inline).expect("before");
         let names = list_sibling_names(dir.path());
@@ -162,9 +165,12 @@ mod tests {
         })
         .expect("recipient-env equality");
 
-        let other = seclusor_keyring::generate_identity_file(dir.path().join("other.txt"))
-            .expect("other")
-            .recipient;
+        let other = seclusor_keyring::generate_identity_file(
+            dir.path().join("other.txt"),
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("other")
+        .recipient;
         std::env::set_var(var, &other);
         let before = fs::read(&inline).expect("before");
         let err = handle_set(SetArgs {
@@ -235,9 +241,12 @@ mod tests {
         })
         .expect("import recipient-file equality");
 
-        let other = seclusor_keyring::generate_identity_file(dir.path().join("other.txt"))
-            .expect("other")
-            .recipient;
+        let other = seclusor_keyring::generate_identity_file(
+            dir.path().join("other.txt"),
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("other")
+        .recipient;
         write_recipient_file(&rfile, &[other.as_str()]);
         fs::write(&dotenv, "APP_API_KEY=should-not-land\n").expect("dotenv");
         let before = fs::read(&inline).expect("before");
@@ -300,9 +309,12 @@ mod tests {
         })
         .expect("import recipient-env equality");
 
-        let other = seclusor_keyring::generate_identity_file(dir.path().join("other.txt"))
-            .expect("other")
-            .recipient;
+        let other = seclusor_keyring::generate_identity_file(
+            dir.path().join("other.txt"),
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("other")
+        .recipient;
         std::env::set_var(var, &other);
         fs::write(&dotenv, "APP_API_KEY=env-mismatch-body\n").expect("dotenv");
         let before = fs::read(&inline).expect("before");
@@ -427,8 +439,11 @@ mod tests {
         let identity_file = dir.path().join("id.txt");
         write_identity_file(&identity_file, TEST_IDENTITY);
         let r1 = fixture_identity().to_public();
-        let gen2 =
-            seclusor_keyring::generate_identity_file(dir.path().join("id2.txt")).expect("id2");
+        let gen2 = seclusor_keyring::generate_identity_file(
+            dir.path().join("id2.txt"),
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("id2");
         let r2: seclusor_crypto::Recipient = gen2.recipient.parse().expect("r2");
 
         let mut secrets = SecretsFile::new("demo");
@@ -538,7 +553,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let (inline, _) = write_inline_encrypted_file(dir.path());
         let wrong = dir.path().join("wrong.txt");
-        seclusor_keyring::generate_identity_file(&wrong).expect("wrong");
+        seclusor_keyring::generate_identity_file(&wrong, seclusor_crypto::RecipientKind::Classic)
+            .expect("wrong");
         let before = fs::read(&inline).expect("before");
         let names = list_sibling_names(dir.path());
         let err = handle_rekey(RekeyArgs {
@@ -570,7 +586,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let protected = dir.path().join("protected.txt");
         let pp = SecretString::from("test-rekey-passphrase-not-a-secret".to_owned());
-        let gen = generate_identity_file_with_passphrase(&protected, &pp).expect("protected id");
+        let gen = generate_identity_file_with_passphrase(
+            &protected,
+            &pp,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("protected id");
         let recipient = gen.recipient;
 
         let input = dir.path().join("plain.json");
@@ -633,7 +654,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let protected = dir.path().join("protected.txt");
         let pp = SecretString::from("unused-passphrase-for-protected-file".to_owned());
-        let gen = generate_identity_file_with_passphrase(&protected, &pp).expect("protected");
+        let gen = generate_identity_file_with_passphrase(
+            &protected,
+            &pp,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("protected");
         let (inline, _) = write_inline_encrypted_file(dir.path());
         // Re-encrypt inline for protected recipient so rekey would need it.
         let secrets = fixture_secrets();
@@ -689,7 +715,11 @@ mod tests {
         let id_a = dir.path().join("id-a.txt");
         let id_b = dir.path().join("id-b.txt");
         write_identity_file(&id_a, TEST_IDENTITY);
-        let gen_b = seclusor_keyring::generate_identity_file(&id_b).expect("b");
+        let gen_b = seclusor_keyring::generate_identity_file(
+            &id_b,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("b");
         write_secrets_file(&input, &fixture_secrets(), true).expect("write");
         handle_bundle_encrypt(BundleEncryptArgs {
             input,
@@ -744,7 +774,11 @@ mod tests {
         let id_a = dir.path().join("id-a.txt");
         let id_c = dir.path().join("id-c.txt");
         write_identity_file(&id_a, TEST_IDENTITY);
-        let gen_c = seclusor_keyring::generate_identity_file(&id_c).expect("c");
+        let gen_c = seclusor_keyring::generate_identity_file(
+            &id_c,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("c");
         write_secrets_file(&input, &fixture_secrets(), true).expect("write");
         handle_bundle_encrypt(BundleEncryptArgs {
             input,
@@ -875,7 +909,11 @@ mod tests {
         let bundle = dir.path().join("secrets.age");
         let identity_file = dir.path().join("id.txt");
         write_identity_file(&identity_file, TEST_IDENTITY);
-        let gen2 = seclusor_keyring::generate_identity_file(dir.path().join("id2.txt")).expect("2");
+        let gen2 = seclusor_keyring::generate_identity_file(
+            dir.path().join("id2.txt"),
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("2");
         let mut secrets = fixture_secrets();
         secrets.env_prefix = Some("APP_".into());
         write_secrets_file(&input, &secrets, true).expect("write");

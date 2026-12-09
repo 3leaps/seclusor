@@ -542,7 +542,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("protected.txt");
         let pp = SecretString::from("test-passphrase-for-cli-preflight".to_owned());
-        generate_identity_file_with_passphrase(&path, &pp).expect("generate protected");
+        generate_identity_file_with_passphrase(&path, &pp, seclusor_crypto::RecipientKind::Classic)
+            .expect("generate protected");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
 
         // No passphrase channel: without preflight-first this would prompt or
@@ -580,8 +581,12 @@ mod tests {
         fs::create_dir_all(&seclusor_cfg).expect("mkdir config");
         let path = seclusor_cfg.join("identity.txt");
         let pp = SecretString::from("test-passphrase-for-cli-pk-preflight".to_owned());
-        let generated =
-            generate_identity_file_with_passphrase(&path, &pp).expect("generate protected");
+        let generated = generate_identity_file_with_passphrase(
+            &path,
+            &pp,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate protected");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
 
         let prev = std::env::var_os("XDG_CONFIG_HOME");
@@ -619,9 +624,9 @@ mod tests {
     #[test]
     fn resolve_recipients_merges_multiple_files_and_deduplicates_preserving_order() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let id1 = seclusor_keyring::generate_identity();
-        let id2 = seclusor_keyring::generate_identity();
-        let id3 = seclusor_keyring::generate_identity();
+        let id1 = seclusor_keyring::generate_identity(seclusor_crypto::RecipientKind::Classic);
+        let id2 = seclusor_keyring::generate_identity(seclusor_crypto::RecipientKind::Classic);
+        let id3 = seclusor_keyring::generate_identity(seclusor_crypto::RecipientKind::Classic);
 
         let file_a = dir.path().join("a.txt");
         let file_b = dir.path().join("b.txt");
@@ -663,7 +668,10 @@ mod tests {
     #[test]
     fn resolve_recipients_rejects_above_max_recipients() {
         let over: Vec<String> = (0..=seclusor_core::constants::MAX_RECIPIENTS)
-            .map(|_| seclusor_keyring::generate_identity().recipient)
+            .map(|_| {
+                seclusor_keyring::generate_identity(seclusor_crypto::RecipientKind::Classic)
+                    .recipient
+            })
             .collect();
         let err = resolve_recipients(&RecipientArgs {
             recipients: over,
@@ -677,7 +685,8 @@ mod tests {
     #[test]
     fn resolve_recipients_refuses_mixed_kinds_across_sources() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let classic = seclusor_keyring::generate_identity().recipient;
+        let classic =
+            seclusor_keyring::generate_identity(seclusor_crypto::RecipientKind::Classic).recipient;
         let hybrid = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid)
             .to_public()
             .to_string();

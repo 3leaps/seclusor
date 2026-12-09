@@ -703,8 +703,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let (inline, old_identity_file) = write_inline_encrypted_file(dir.path());
         let new_identity_file = dir.path().join("new-id.txt");
-        let generated =
-            seclusor_keyring::generate_identity_file(&new_identity_file).expect("new identity");
+        let generated = seclusor_keyring::generate_identity_file(
+            &new_identity_file,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("new identity");
         let before = fs::read(&inline).expect("before");
 
         let err = handle_rekey(RekeyArgs {
@@ -770,10 +773,16 @@ mod tests {
         let (inline, old_identity_file) = write_inline_encrypted_file(dir.path());
         let new_id_a = dir.path().join("new-a.txt");
         let new_id_b = dir.path().join("new-b.txt");
-        let generated_a =
-            seclusor_keyring::generate_identity_file(&new_id_a).expect("new identity a");
-        let generated_b =
-            seclusor_keyring::generate_identity_file(&new_id_b).expect("new identity b");
+        let generated_a = seclusor_keyring::generate_identity_file(
+            &new_id_a,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("new identity a");
+        let generated_b = seclusor_keyring::generate_identity_file(
+            &new_id_b,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("new identity b");
         let recipient_file = dir.path().join("recipients.txt");
         fs::write(
             &recipient_file,
@@ -830,8 +839,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let (inline, old_identity_file) = write_inline_encrypted_file(dir.path());
         let new_identity_file = dir.path().join("new-id.txt");
-        let generated =
-            seclusor_keyring::generate_identity_file(&new_identity_file).expect("new identity");
+        let generated = seclusor_keyring::generate_identity_file(
+            &new_identity_file,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("new identity");
         let recipient_file = dir.path().join("recipients.txt");
         let old_list = format!("{}\n", fixture_recipient_string());
         fs::write(&recipient_file, &old_list).expect("seed recipients");
@@ -1084,8 +1096,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let (inline, old_identity_file) = write_inline_encrypted_file(dir.path());
         let new_identity_file = dir.path().join("new-id.txt");
-        let generated =
-            seclusor_keyring::generate_identity_file(&new_identity_file).expect("new identity");
+        let generated = seclusor_keyring::generate_identity_file(
+            &new_identity_file,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("new identity");
         let recipient_target = dir.path().join("recipients-target.txt");
         fs::write(
             &recipient_target,

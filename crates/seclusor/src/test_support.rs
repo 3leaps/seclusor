@@ -88,8 +88,11 @@ pub(crate) fn blob_fixture_identity_and_recipient(
     dir: &std::path::Path,
 ) -> (PathBuf, seclusor_keyring::Recipient) {
     let identity_path = dir.join("blob-identity.txt");
-    let generated =
-        seclusor_keyring::generate_identity_file(&identity_path).expect("generate identity");
+    let generated = seclusor_keyring::generate_identity_file(
+        &identity_path,
+        seclusor_crypto::RecipientKind::Classic,
+    )
+    .expect("generate identity");
     let recipient: seclusor_keyring::Recipient =
         generated.recipient.parse().expect("parse recipient");
     (identity_path, recipient)
