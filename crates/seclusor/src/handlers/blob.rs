@@ -9103,6 +9103,26 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
                 continue;
             }
             Ok(false) => {}
+            Err(err @ seclusor_crypto::CryptoError::HeaderTooLarge { .. }) => {
+                summary.skipped += 1;
+                let msg = err.to_string();
+                eprintln!("skip {path_str}: not-age ({msg})");
+                report_files.push(BatchReportFileEntry {
+                    path: path_str,
+                    status: "not-age".to_string(),
+                    opened_with: None,
+                    stanzas_before: None,
+                    stanzas_after: None,
+                    delta: None,
+                    mode_before,
+                    mode_after: None,
+                    backup: None,
+                    sha256_before: Some(current_sha256),
+                    sha256_after: None,
+                    error: Some(msg),
+                });
+                continue;
+            }
             Err(_) => {
                 if is_json_secrets_document(&prior_snapshot.bytes) {
                     summary.skipped += 1;
@@ -11519,7 +11539,7 @@ mod tests {
         for _ in 0..=seclusor_crypto::MAX_HEADER_STANZAS {
             data.extend_from_slice(b"-> X25519 AAAA\nAAAA\n");
         }
-        data.extend_from_slice(b"--- AAAA\n");
+        data.extend_from_slice(b"--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
         let blob = dir.path().join("long-header.age");
         fs::write(&blob, &data).expect("write blob");
         let err = handle_blob_verify(BlobVerifyArgs {
