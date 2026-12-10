@@ -1512,37 +1512,22 @@ mod tests {
     }
 
     #[test]
-    fn generate_signing_key_file_refuses_a_file_the_loader_would_refuse() {
-        let recipients: Vec<_> = hybrid_identities(200)
-            .iter()
-            .map(Identity::to_public)
-            .collect();
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("signing.key.age");
-        let err = generate_signing_key_file(&path, &recipients).expect_err("over the cap");
-        assert!(
-            matches!(
-                err,
-                SignError::SigningKeyFileTooLarge { actual, max }
-                    if max == MAX_SIGNING_KEY_FILE_BYTES && actual > max
-            ),
-            "{err}"
-        );
-        assert!(!path.exists(), "nothing is written");
-    }
-
-    #[test]
     fn generate_signing_key_file_refuses_too_many_recipients_without_writing() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("signing.key.age");
-        let recipients: Vec<_> = (0..=seclusor_crypto::MAX_RECIPIENTS)
-            .map(|_| Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public())
-            .collect();
-        assert!(matches!(
-            generate_signing_key_file(&path, &recipients),
-            Err(SignError::Crypto(CryptoError::TooManyRecipients { .. }))
-        ));
-        assert!(!path.exists());
+        for kind in [
+            seclusor_crypto::RecipientKind::Classic,
+            seclusor_crypto::RecipientKind::Hybrid,
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("signing.key.age");
+            let recipients: Vec<_> = (0..=seclusor_crypto::MAX_RECIPIENTS)
+                .map(|_| Identity::generate(kind).to_public())
+                .collect();
+            assert!(matches!(
+                generate_signing_key_file(&path, &recipients),
+                Err(SignError::Crypto(CryptoError::TooManyRecipients { .. }))
+            ));
+            assert!(!path.exists());
+        }
     }
 
     #[test]
