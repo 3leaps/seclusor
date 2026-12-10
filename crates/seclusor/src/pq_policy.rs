@@ -23,6 +23,16 @@ pub(crate) const SILENCE_CLASSIC_WARNING: &str = "SILENCE_I_KNOW_CLASSIC_IS_NOT_
 static REQUIRE_PQ_FLAG: AtomicBool = AtomicBool::new(false);
 static WARNED: AtomicBool = AtomicBool::new(false);
 
+/// A policy environment variable. In-process unit tests do not read the
+/// ambient environment; the CLI tests set it on the spawned binary.
+fn policy_env(name: &str) -> Option<OsString> {
+    if cfg!(test) {
+        None
+    } else {
+        std::env::var_os(name)
+    }
+}
+
 /// Record `--require-pq` for this process.
 pub(crate) fn set_require_pq_flag(required: bool) {
     REQUIRE_PQ_FLAG.store(required, Ordering::SeqCst);
@@ -34,7 +44,7 @@ pub(crate) fn set_require_pq_flag(required: bool) {
 pub(crate) fn require_pq() -> CliResult<bool> {
     require_pq_from(
         REQUIRE_PQ_FLAG.load(Ordering::SeqCst),
-        std::env::var_os(REQUIRE_PQ_ENV),
+        policy_env(REQUIRE_PQ_ENV),
     )
 }
 
@@ -88,7 +98,7 @@ fn check_classic_target_count(classic: usize) -> CliResult<()> {
             plural(classic, "recipient", "recipients")
         )));
     }
-    if !classic_warning_silenced(std::env::var_os(PQ_WARNINGS_ENV).as_deref())
+    if !classic_warning_silenced(policy_env(PQ_WARNINGS_ENV).as_deref())
         && !WARNED.swap(true, Ordering::SeqCst)
     {
         eprintln!(

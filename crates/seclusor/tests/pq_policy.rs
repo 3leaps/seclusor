@@ -696,3 +696,30 @@ fn rekey_batch_refuses_before_windows_recipient_recovery() {
     );
     assert!(!write_recipients.exists());
 }
+
+#[test]
+fn signing_key_generation_refuses_classic_targets_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
+    let output = dir.path().join("signing.key.age");
+    let out = seclusor(
+        &[
+            "keys",
+            "signing",
+            "generate",
+            "--output",
+            output.to_str().unwrap(),
+            "--recipient",
+            &classic,
+            "--require-pq",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing to encrypt to 1 classic (X25519) recipient"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!output.exists());
+}
