@@ -8520,6 +8520,48 @@ pub(crate) fn handle_blob_rekey_batch(args: BlobRekeyBatchArgs) -> CliResult<()>
     handle_blob_rekey_batch_with_policy(args, false)
 }
 
+/// The target recipients `blob rekey-batch` can read before a Windows
+/// `--write-recipients` recovery, for an early post-quantum refusal. A
+/// recipient file that cannot be read yet is read from its displaced
+/// `.seclusor-displaced-<leaf>` sibling, the entry recovery restores. Sources
+/// that still fail are skipped; the resolution after recovery reports them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pre_recovery_target_recipients(args: &crate::cli::RecipientArgs) -> Vec<Recipient> {
+    use seclusor_keyring::{
+        discover_recipients_from_env_var, discover_recipients_from_file, DEFAULT_RECIPIENTS_ENV_VAR,
+    };
+    let mut recipients: Vec<Recipient> = args
+        .recipients
+        .iter()
+        .filter_map(|recipient| recipient.parse().ok())
+        .collect();
+    for path in &args.recipient_files {
+        let found = discover_recipients_from_file(path).or_else(|err| {
+            match path.file_name().filter(|leaf| !leaf.is_empty()) {
+                Some(leaf) => {
+                    let mut displaced = std::ffi::OsString::from(".seclusor-displaced-");
+                    displaced.push(leaf);
+                    discover_recipients_from_file(path.with_file_name(displaced))
+                }
+                None => Err(err),
+            }
+        });
+        recipients.extend(found.unwrap_or_default());
+    }
+    let env_var = match &args.recipient_env_var {
+        Some(env_var) => Some(env_var.as_str()),
+        None if args.recipients.is_empty() && args.recipient_files.is_empty() => {
+            Some(DEFAULT_RECIPIENTS_ENV_VAR)
+        }
+        None => None,
+    };
+    if let Some(env_var) = env_var {
+        recipients.extend(discover_recipients_from_env_var(env_var).unwrap_or_default());
+    }
+    let mut seen = HashSet::new();
+    recipients.retain(|recipient| seen.insert(recipient.to_string()));
+    recipients
+}
 pub(crate) fn handle_blob_rekey_batch_with_policy(
     args: BlobRekeyBatchArgs,
     allow_recipient_mismatch: bool,
@@ -8562,23 +8604,13 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
     // resolving `--recipient-file` / `--prior-recipient-file` so a retry where the same
     // file is used as both input and `--write-recipients` restores `.seclusor-displaced-<leaf>`
     // before reading recipient inputs.
-    // The post-quantum policy is applied before that recovery whenever the
-    // targets can be read now; otherwise (the only target source is the file
-    // recovery restores) right after it, before anything is encrypted.
+    // A post-quantum refusal comes before that recovery; the full target set
+    // is checked once it is resolved, before anything is encrypted.
     #[cfg(windows)]
     if args.apply && args.write_recipients.is_some() {
-        match crate::resolve::resolve_recipient_set(&args.recipients) {
-            Ok(early) => crate::pq_policy::check_encryption_targets(&early)?,
-            // A recipient file is unreadable until recovered: check the
-            // literal --recipient values now.
-            Err(_) => {
-                if let Ok(literal) = seclusor_crypto::parse_recipients(
-                    args.recipients.recipients.iter().map(String::as_str),
-                ) {
-                    crate::pq_policy::check_encryption_targets(&literal)?;
-                }
-            }
-        }
+        crate::pq_policy::refuse_classic_targets_if_required(&pre_recovery_target_recipients(
+            &args.recipients,
+        ))?;
     }
     #[cfg(windows)]
     if args.apply {
@@ -9932,6 +9964,42 @@ mod tests {
 
     use crate::cli::*;
     use crate::test_support::*;
+
+    #[test]
+    fn pre_recovery_targets_read_every_available_source() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_, from_literal) = blob_fixture_identity_and_recipient(dir.path());
+        let other = tempfile::tempdir().expect("temp dir");
+        let (_, from_file) = blob_fixture_identity_and_recipient(other.path());
+        let third = tempfile::tempdir().expect("temp dir");
+        let (_, from_displaced) = blob_fixture_identity_and_recipient(third.path());
+
+        let readable = dir.path().join("readable.txt");
+        fs::write(&readable, format!("{from_file}\n{from_literal}\n")).expect("write");
+        // Missing until recovery restores it from its displaced sibling.
+        let displaced_leaf = dir.path().join("recipients.txt");
+        fs::write(
+            dir.path().join(".seclusor-displaced-recipients.txt"),
+            format!("{from_displaced}\n"),
+        )
+        .expect("write");
+        let missing = dir.path().join("missing.txt");
+
+        let found = pre_recovery_target_recipients(&RecipientArgs {
+            recipients: vec!["not-a-recipient".to_string(), from_literal.to_string()],
+            recipient_files: vec![readable, displaced_leaf, missing],
+            recipient_env_var: None,
+        });
+        let found: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            found,
+            [
+                from_literal.to_string(),
+                from_file.to_string(),
+                from_displaced.to_string()
+            ]
+        );
+    }
 
     #[test]
     fn blob_encrypt_decrypt_roundtrip_text_file() {

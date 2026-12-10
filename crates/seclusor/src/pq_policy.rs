@@ -69,11 +69,36 @@ fn classic_warning_silenced(env: Option<&OsStr>) -> bool {
 pub(crate) fn check_encryption_targets<'a>(
     recipients: impl IntoIterator<Item = &'a Recipient>,
 ) -> CliResult<()> {
-    let classic = recipients
+    check_classic_target_count(classic_count(recipients))
+}
+
+/// Refuse classic recipients when post-quantum recipients are required, with
+/// no warning: an early check against part of a target set, which
+/// [`check_encryption_targets`] checks in full once it is resolved.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn refuse_classic_targets_if_required<'a>(
+    recipients: impl IntoIterator<Item = &'a Recipient>,
+) -> CliResult<()> {
+    let classic = classic_count(recipients);
+    if classic > 0 && require_pq()? {
+        return Err(classic_refusal(classic));
+    }
+    Ok(())
+}
+
+fn classic_count<'a>(recipients: impl IntoIterator<Item = &'a Recipient>) -> usize {
+    recipients
         .into_iter()
         .filter(|recipient| matches!(recipient.kind(), RecipientKind::Classic))
-        .count();
-    check_classic_target_count(classic)
+        .count()
+}
+
+fn classic_refusal(classic: usize) -> CliError {
+    CliError::Message(format!(
+        "refusing to encrypt to {classic} classic (X25519) {}: post-quantum recipients are \
+         required (--require-pq or {REQUIRE_PQ_ENV}=1); use hybrid (age1pq1...) recipients",
+        plural(classic, "recipient", "recipients")
+    ))
 }
 
 /// [`check_encryption_targets`] for recipients held as strings (document
@@ -91,12 +116,7 @@ fn check_classic_target_count(classic: usize) -> CliResult<()> {
         return Ok(());
     }
     if require_pq()? {
-        return Err(CliError::Message(format!(
-            "refusing to encrypt to {classic} classic (X25519) {}: post-quantum recipients \
-             are required (--require-pq or {REQUIRE_PQ_ENV}=1); use hybrid (age1pq1...) \
-             recipients",
-            plural(classic, "recipient", "recipients")
-        )));
+        return Err(classic_refusal(classic));
     }
     if !classic_warning_silenced(policy_env(PQ_WARNINGS_ENV).as_deref())
         && !WARNED.swap(true, Ordering::SeqCst)
@@ -127,13 +147,18 @@ pub(crate) fn classic_drift(census: StanzaCensus) -> Option<String> {
     }
 }
 
-/// Describe inline encrypted values that carry classic stanzas, or `None`
-/// when there are none.
-pub(crate) fn classic_inline_drift(classic_values: usize) -> Option<String> {
+/// Describe inline encrypted values that carry classic stanzas, of which
+/// `mixed_values` also carry hybrid stanzas, or `None` when there are none.
+pub(crate) fn classic_inline_drift(classic_values: usize, mixed_values: usize) -> Option<String> {
     (classic_values > 0).then(|| {
+        let mixed = if mixed_values > 0 {
+            format!(" ({mixed_values} mixed with hybrid)")
+        } else {
+            String::new()
+        };
         format!(
-            "classic (X25519) recipient stanzas in {classic_values} encrypted {}, not \
-             post-quantum",
+            "classic (X25519) recipient stanzas in {classic_values} encrypted {}{mixed}, \
+             not post-quantum",
             plural(classic_values, "value", "values")
         )
     })
@@ -250,6 +275,22 @@ mod tests {
         assert_eq!(
             classic_drift(census(2, 1)).as_deref(),
             Some("mixed recipients (2 classic, 1 hybrid), not post-quantum")
+        );
+    }
+
+    #[test]
+    fn inline_drift_counts_values_and_names_mixed_ones() {
+        assert_eq!(classic_inline_drift(0, 0), None);
+        assert_eq!(
+            classic_inline_drift(1, 0).as_deref(),
+            Some("classic (X25519) recipient stanzas in 1 encrypted value, not post-quantum")
+        );
+        assert_eq!(
+            classic_inline_drift(3, 1).as_deref(),
+            Some(
+                "classic (X25519) recipient stanzas in 3 encrypted values (1 mixed with \
+                 hybrid), not post-quantum"
+            )
         );
     }
 }

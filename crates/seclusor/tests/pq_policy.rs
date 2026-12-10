@@ -490,6 +490,46 @@ fn inline_metadata_targets_are_refused_before_any_identity_is_loaded() {
 }
 
 #[test]
+fn an_inline_reference_edit_is_outside_the_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (classic_id, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
+    let doc = dir.path().join("secrets.json");
+    let init = seclusor(
+        &[
+            "secrets",
+            "init",
+            "--file",
+            doc.to_str().unwrap(),
+            "--codec",
+            "inline",
+            "--recipient",
+            &classic,
+        ],
+        &[],
+    );
+    assert!(init.status.success(), "{}", stderr(&init));
+    for extra in [&[][..], &["--recipient", classic.as_str()][..]] {
+        let mut args = vec![
+            "secrets",
+            "set",
+            "--file",
+            doc.to_str().unwrap(),
+            "--key",
+            "API_URL",
+            "--ref",
+            "vault://example/api",
+            "--identity-file",
+            classic_id.to_str().unwrap(),
+            "--require-pq",
+        ];
+        args.extend(extra);
+        let out = seclusor(&args, &[]);
+        assert!(out.status.success(), "{extra:?}: {}", stderr(&out));
+        assert!(!stderr(&out).contains(CLASSIC_WARNING), "{}", stderr(&out));
+    }
+}
+
+#[test]
 fn a_bundle_document_write_is_refused_under_require_pq() {
     let dir = tempfile::tempdir().unwrap();
     let (classic_id, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
@@ -655,6 +695,91 @@ fn validate_reports_drift_from_ciphertext_without_recipients_metadata() {
     }
 }
 
+fn base64_standard(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn validate_names_mixed_inline_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (classic_id, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
+    let doc = dir.path().join("secrets.json");
+    let init = seclusor(
+        &[
+            "secrets",
+            "init",
+            "--file",
+            doc.to_str().unwrap(),
+            "--codec",
+            "inline",
+            "--recipient",
+            &classic,
+        ],
+        &[],
+    );
+    assert!(init.status.success(), "{}", stderr(&init));
+    let set = seclusor(
+        &[
+            "secrets",
+            "set",
+            "--file",
+            doc.to_str().unwrap(),
+            "--key",
+            "API_KEY",
+            "--value",
+            "not-a-real-secret",
+            "--identity-file",
+            classic_id.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(set.status.success(), "{}", stderr(&set));
+
+    // A second value whose ciphertext has classic and hybrid stanzas.
+    let mixed = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mixed-recipients")
+            .join("mixed.age"),
+    )
+    .unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&doc).unwrap()).unwrap();
+    let credentials = json["projects"][0]["credentials"].as_object_mut().unwrap();
+    let mut credential = credentials["API_KEY"].clone();
+    credential["value"] = format!("sec:age:v1:{}", base64_standard(&mixed)).into();
+    credentials.insert("OTHER_KEY".into(), credential);
+    fs::write(&doc, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+    let out = seclusor(
+        &["secrets", "validate", "--file", doc.to_str().unwrap()],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out).lines().next(),
+        Some(
+            "note: document has classic (X25519) recipient stanzas in 2 encrypted values (1 \
+             mixed with hybrid), not post-quantum; rekey to hybrid (age1pq1...) recipients"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// On Windows, a displaced `--write-recipients` entry left by an interrupted
 /// run is recovered at the start of `rekey-batch --apply`. A refusal under
 /// `--require-pq` comes first and leaves it untouched.
@@ -695,6 +820,74 @@ fn rekey_batch_refuses_before_windows_recipient_recovery() {
         format!("{classic}\n")
     );
     assert!(!write_recipients.exists());
+}
+
+/// The refusal before a Windows recovery covers recipient files and
+/// environment variables, including a `--write-recipients` file that only its
+/// displaced entry holds.
+#[cfg(windows)]
+#[test]
+fn rekey_batch_refuses_every_target_source_before_windows_recipient_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (classic_id, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
+    let (blob, _) = encrypt_blob(dir.path(), "source", &[&classic], &[], &[]);
+    let other_file = dir.path().join("other-recipients.txt");
+    fs::write(&other_file, format!("{classic}\n")).unwrap();
+    let write_recipients = dir.path().join("recipients.txt");
+    let displaced = dir.path().join(".seclusor-displaced-recipients.txt");
+    let other = other_file.to_str().unwrap();
+    let written = write_recipients.to_str().unwrap();
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+    let cases: [Case; 5] = [
+        (&["--recipient-file", other], &[]),
+        (
+            &["--recipient-env-var", "PQ_TEST_RECIPIENTS"],
+            &[("PQ_TEST_RECIPIENTS", classic.as_str())],
+        ),
+        (&["--recipient-file", written], &[]),
+        (
+            &["--recipient-file", other, "--recipient-file", written],
+            &[],
+        ),
+        (
+            &[
+                "--recipient-file",
+                written,
+                "--recipient-env-var",
+                "PQ_TEST_RECIPIENTS",
+            ],
+            &[("PQ_TEST_RECIPIENTS", classic.as_str())],
+        ),
+    ];
+    for (targets, env) in cases {
+        fs::write(&displaced, format!("{classic}\n")).unwrap();
+        let mut args = vec![
+            "secrets",
+            "blob",
+            "rekey-batch",
+            blob.to_str().unwrap(),
+            "--apply",
+            "--identity-file",
+            classic_id.to_str().unwrap(),
+            "--write-recipients",
+            written,
+            "--require-pq",
+        ];
+        args.extend(targets);
+        let out = seclusor(&args, env);
+        assert!(!out.status.success(), "{targets:?}");
+        assert!(
+            stderr(&out).contains("refusing to encrypt to 1 classic (X25519) recipient"),
+            "{targets:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(
+            fs::read_to_string(&displaced).unwrap(),
+            format!("{classic}\n"),
+            "{targets:?}"
+        );
+        assert!(!write_recipients.exists(), "{targets:?}");
+    }
 }
 
 #[test]
