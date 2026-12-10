@@ -286,6 +286,37 @@ Both Alice and Bob can decrypt `secrets.age` with their respective identity
 files. To change who can decrypt, re-encrypt with a different recipient set
 (rekeying — `seclusor secrets rekey`, and library APIs).
 
+## Post-quantum recipients
+
+A hybrid recipient (`age1pq1...`) combines ML-KEM-768 with X25519 and is
+post-quantum. A classic recipient (`age1...`) is X25519 only. A file is
+encrypted to one kind or the other.
+
+- **Encrypting to classic recipients** works and prints one warning on
+  stderr per command.
+- **Requiring post-quantum recipients:** pass `--require-pq` or set
+  `SECLUSOR_REQUIRE_PQ=1`. A command that would encrypt to a classic
+  recipient is then refused before it writes anything. For
+  `SECLUSOR_REQUIRE_PQ`, `1` requires post-quantum recipients and `0`, an
+  empty value or unset does not; any other value is an error in a command that
+  encrypts to classic recipients or reports classic drift. The flag takes
+  precedence over the variable. `AGE_PQC_REQUIRED` has no effect on seclusor.
+- **Silencing the warning** (for example in CI during a migration): set
+  `SECLUSOR_PQ_WARNINGS=SILENCE_I_KNOW_CLASSIC_IS_NOT_POST_QUANTUM`. Only
+  that exact value silences it, it silences only this warning, and it never
+  overrides `--require-pq`.
+- **Decrypting** classic files always works.
+- **Reports:** `secrets validate`, `secrets blob verify` and the
+  `blob rekey-batch` plan note classic or mixed recipients on stderr. With
+  `--require-pq`, `validate` and `blob verify` exit non-zero on them.
+- `AGE_PQC_REQUIRED` and `AGE_PQC_WARNINGS` are settings of the `rage` tool.
+  seclusor does not read them: whatever their value, including one `rage`
+  refuses to run with, seclusor's behaviour is unchanged.
+
+Re-encrypting to hybrid recipients protects a secret from then on. A secret
+whose classic ciphertext may already have been copied, for example from any
+shared or public repository history, should itself be rotated.
+
 ## Common workflows
 
 ### Single developer

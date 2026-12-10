@@ -9,6 +9,7 @@ mod handlers;
 mod hidden_input;
 mod io;
 mod lenient;
+mod pq_policy;
 mod resolve;
 #[cfg(test)]
 mod test_support;
@@ -32,6 +33,7 @@ fn main() {
 
 fn run() -> CliResult<()> {
     let cli = Cli::parse();
+    pq_policy::set_require_pq_flag(cli.require_pq);
 
     match cli.command {
         TopLevelCommand::Secrets(secrets) => {

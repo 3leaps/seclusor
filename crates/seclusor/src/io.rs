@@ -213,6 +213,44 @@ pub(crate) fn read_runtime_document_file(
     Ok(resolve_runtime_document_from_file(path, identities)?)
 }
 
+/// [`read_runtime_document_file`] that also returns the bytes it loaded, read
+/// once and bounded by the limit for their kind, so further checks see the
+/// same document.
+pub(crate) fn read_runtime_document_snapshot(
+    path: &Path,
+    identities: &[Identity],
+) -> CliResult<(ResolvedDocument, Vec<u8>)> {
+    let mut file = fs::File::open(path)?;
+    let overall = MAX_BUNDLE_CIPHERTEXT_BYTES.max(MAX_SECRETS_DOC_BYTES);
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(overall as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let is_bundle = seclusor_codec::is_bundle_ciphertext(&bytes);
+    let max = if is_bundle {
+        MAX_BUNDLE_CIPHERTEXT_BYTES
+    } else {
+        MAX_SECRETS_DOC_BYTES
+    };
+    if bytes.len() > max {
+        let actual = file.metadata()?.len().max(bytes.len() as u64);
+        return Err(if is_bundle {
+            seclusor_codec::CodecError::BundleCiphertextTooLarge {
+                actual,
+                max: max as u64,
+            }
+            .into()
+        } else {
+            CliError::Core(SeclusorError::DocumentTooLarge {
+                actual: actual as usize,
+                max,
+            })
+        });
+    }
+    let resolved = seclusor_codec::resolve_runtime_document(&bytes, identities)?;
+    Ok((resolved, bytes))
+}
+
 /// Write a **plaintext** secrets JSON document.
 ///
 /// Plaintext paths intentionally do **not** use the ciphertext-only atomic
@@ -275,6 +313,27 @@ mod tests {
 
     use crate::error::CliError;
     use crate::test_support::*;
+
+    #[test]
+    fn document_snapshot_size_errors_match_the_codec_loader() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let document = dir.path().join("oversized.json");
+        fs::write(&document, vec![b' '; MAX_SECRETS_DOC_BYTES + 1]).expect("write");
+        let mut bundle_bytes = b"age-encryption.org/v1\n".to_vec();
+        bundle_bytes.resize(MAX_BUNDLE_CIPHERTEXT_BYTES + 1, b'x');
+        let bundle = dir.path().join("oversized.age");
+        fs::write(&bundle, bundle_bytes).expect("write");
+        for path in [&document, &bundle] {
+            let snapshot = read_runtime_document_snapshot(path, &[]).expect_err("oversized");
+            let loader = read_runtime_document_file(path, &[]).expect_err("oversized");
+            assert_eq!(
+                snapshot.to_string(),
+                loader.to_string(),
+                "{}",
+                path.display()
+            );
+        }
+    }
 
     #[test]
     fn write_and_read_secrets_roundtrip() {

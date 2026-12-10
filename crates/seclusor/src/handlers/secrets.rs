@@ -26,8 +26,8 @@ use crate::handlers::encrypted_write::{
     ensure_inline_metadata_targets, ensure_inline_stanza_count_matches,
     inline_establishment_coverage_ok, load_inline_full_for_write, recipient_channels_present,
     recipient_strings, refuse_plaintext_recipient_intent, refuse_scrypt_bundle_write,
-    resolve_explicit_document_targets, resolve_set_material, resolve_write_recipients, SetMaterial,
-    ValueChannelArgs,
+    resolve_explicit_document_target_set, resolve_explicit_document_targets, resolve_set_material,
+    resolve_write_recipient_set, resolve_write_recipients, SetMaterial, ValueChannelArgs,
 };
 use crate::io::{
     probe_write_target, read_file_with_limit, read_runtime_document_file,
@@ -282,8 +282,15 @@ fn handle_set_inline_encrypted(
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
     // Targets and visible metadata are checked before any identity is unlocked.
-    let explicit = resolve_explicit_document_targets(&args.recipients)?;
-    ensure_inline_metadata_targets(prior_bytes)?;
+    // A reference edit encrypts nothing, so the post-quantum policy does not
+    // apply to it.
+    let encrypts = args.reference.is_none();
+    let explicit = if encrypts {
+        resolve_explicit_document_targets(&args.recipients)?
+    } else {
+        resolve_explicit_document_target_set(&args.recipients)?
+    };
+    ensure_inline_metadata_targets(prior_bytes, encrypts)?;
     // Full-load boundary: resolve identity once and decrypt-validate every field.
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
     let secrets = load_inline_full_for_write(prior_bytes, &identities)?;
@@ -364,7 +371,7 @@ fn handle_set_inline_encrypted(
             // recipient policy when metadata/explicit channels are present.
             let mut working = secrets;
             if working.recipients.is_some() || explicit.is_some() {
-                let resolved = resolve_write_recipients(
+                let resolved = resolve_write_recipient_set(
                     working.recipients.as_deref(),
                     explicit,
                     // Ref-only does not establish (does not cover encrypted fields).
@@ -923,7 +930,16 @@ fn emit_structural_only_write_status(command: &str, source: DocumentSource) {
 
 pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
     let identities = resolve_identities(&args.identities, &args.passphrase, false)?;
-    let resolved = read_runtime_document_file(&args.file, &identities)?;
+    let (resolved, bytes) = crate::io::read_runtime_document_snapshot(&args.file, &identities)?;
+    // Drift from the stored ciphertext of the same snapshot; the recipients
+    // metadata only when there is no ciphertext yet.
+    let drift = document_ciphertext_drift(&bytes)?.or_else(|| {
+        resolved
+            .secrets
+            .recipients
+            .as_deref()
+            .and_then(crate::pq_policy::classic_metadata_drift)
+    });
     // resolve_runtime_document already validates appropriately. Re-check with
     // the mode-correct policy: Full loads may be decrypted working copies
     // (plaintext values + recipients) — structure only. Structural-only keeps
@@ -931,6 +947,7 @@ pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
     match resolved.mode {
         seclusor_codec::LoadMode::StructuralOnly => {
             validate_strict(&resolved.secrets)?;
+            crate::pq_policy::report_drift("document", drift)?;
             // Encoding/shape only — not authenticity or decryptability.
             println!("structural-only valid");
             eprintln!(
@@ -942,10 +959,45 @@ pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
         }
         seclusor_codec::LoadMode::Full => {
             seclusor_core::validate::validate_structure_strict(&resolved.secrets)?;
+            crate::pq_policy::report_drift("document", drift)?;
             println!("valid");
         }
     }
     Ok(())
+}
+
+/// Classic drift in a document's stored ciphertext: the bundle header, or the
+/// inline encrypted values that carry classic stanzas. `None` when there is
+/// none (including a plaintext document).
+fn document_ciphertext_drift(bytes: &[u8]) -> CliResult<Option<String>> {
+    use seclusor_core::constants::INLINE_CIPHERTEXT_PREFIX;
+    if seclusor_codec::is_bundle_ciphertext(bytes) {
+        let census = seclusor_crypto::recipient_stanza_census(bytes)?;
+        return Ok(crate::pq_policy::classic_drift(census));
+    }
+    let document = crate::io::secrets_from_bytes(bytes)?;
+    let (mut classic_values, mut mixed_values) = (0usize, 0usize);
+    for project in &document.projects {
+        for credential in project.credentials.values() {
+            let Some(value) = credential.value.as_deref() else {
+                continue;
+            };
+            if !value.starts_with(INLINE_CIPHERTEXT_PREFIX) {
+                continue;
+            }
+            let census = seclusor_crypto::inline_recipient_stanza_census(value)?;
+            if census.classic > 0 {
+                classic_values += 1;
+                if census.hybrid > 0 {
+                    mixed_values += 1;
+                }
+            }
+        }
+    }
+    Ok(crate::pq_policy::classic_inline_drift(
+        classic_values,
+        mixed_values,
+    ))
 }
 
 pub(crate) fn handle_export_env(args: ExportEnvArgs) -> CliResult<()> {
@@ -1150,7 +1202,7 @@ fn handle_import_env_inline(
     allow_recipient_mismatch: bool,
 ) -> CliResult<()> {
     let explicit = resolve_explicit_document_targets(&args.recipients)?;
-    ensure_inline_metadata_targets(prior_bytes)?;
+    ensure_inline_metadata_targets(prior_bytes, true)?;
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
     let secrets = load_inline_full_for_write(prior_bytes, &identities)?;
     let imported = prepare_import_pairs(&secrets, &args)?;

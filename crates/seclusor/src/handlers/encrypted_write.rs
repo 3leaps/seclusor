@@ -50,11 +50,27 @@ pub(crate) fn resolve_explicit_document_targets(
     }
 }
 
+/// [`resolve_explicit_document_targets`] for a write that encrypts nothing
+/// (a reference edit): the document rule without the post-quantum policy.
+pub(crate) fn resolve_explicit_document_target_set(
+    args: &RecipientArgs,
+) -> CliResult<Option<Vec<Recipient>>> {
+    if !recipient_channels_present(args) {
+        return Ok(None);
+    }
+    let recipients = crate::resolve::resolve_recipient_set(args)?;
+    seclusor_core::validate::ensure_document_target_recipients(
+        recipients.iter().map(ToString::to_string),
+    )?;
+    Ok(Some(recipients))
+}
+
 /// Check the `recipients` metadata of an inline document against the document
 /// rule from its raw JSON, before any identity is unlocked or value decrypted.
 ///
-/// Unparseable input is left to the document loader, which reports it.
-pub(crate) fn ensure_inline_metadata_targets(prior_bytes: &[u8]) -> CliResult<()> {
+/// Unparseable input is left to the document loader, which reports it. When
+/// the write `encrypts` values, the post-quantum policy applies to them too.
+pub(crate) fn ensure_inline_metadata_targets(prior_bytes: &[u8], encrypts: bool) -> CliResult<()> {
     #[derive(serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
@@ -65,6 +81,9 @@ pub(crate) fn ensure_inline_metadata_targets(prior_bytes: &[u8]) -> CliResult<()
     }) = serde_json::from_slice::<Metadata>(prior_bytes)
     {
         seclusor_core::validate::ensure_document_target_recipients(&recipients)?;
+        if encrypts {
+            crate::pq_policy::check_encryption_target_strings(&recipients)?;
+        }
     }
     Ok(())
 }
@@ -106,7 +125,23 @@ pub(crate) fn refuse_plaintext_recipient_intent(
 ///
 /// `coverage_ok` is true when establishment is permitted for this write
 /// (bundle always; inline when no untouched encrypted fields remain).
+///
+/// The post-quantum recipient policy is applied to the resolved set.
 pub(crate) fn resolve_write_recipients(
+    document_recipients: Option<&[String]>,
+    explicit: Option<Vec<Recipient>>,
+    coverage_ok: bool,
+    allow_mismatch: bool,
+) -> CliResult<ResolvedWriteRecipients> {
+    let resolved =
+        resolve_write_recipient_set(document_recipients, explicit, coverage_ok, allow_mismatch)?;
+    crate::pq_policy::check_encryption_targets(&resolved.recipients)?;
+    Ok(resolved)
+}
+
+/// [`resolve_write_recipients`] without the post-quantum policy, for a write
+/// that encrypts nothing.
+pub(crate) fn resolve_write_recipient_set(
     document_recipients: Option<&[String]>,
     explicit: Option<Vec<Recipient>>,
     coverage_ok: bool,
