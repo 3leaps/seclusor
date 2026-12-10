@@ -986,3 +986,56 @@ fn blob_rekey_batch_json_stdout_purity_schema_and_single_passphrase_unlock() {
         assert_eq!(rf_parsed["summary"]["already_done"], 2);
     }
 }
+
+#[test]
+fn blob_rekey_batch_reports_an_oversized_age_header_by_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = dir.path().join("identity.txt");
+    let gen = run_seclusor(&[
+        "keys",
+        "age",
+        "identity",
+        "generate",
+        "--output",
+        id.to_str().unwrap(),
+    ]);
+    assert!(gen.status.success());
+    let recipient = String::from_utf8(gen.stdout).unwrap().trim().to_string();
+
+    let mut data = b"age-encryption.org/v1\n".to_vec();
+    for _ in 0..80 {
+        data.extend_from_slice(b"-> X25519 AAAA\nAAAA\n");
+    }
+    data.extend_from_slice(b"--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+    let blob = dir.path().join("long-header.age");
+    fs::write(&blob, &data).expect("write blob");
+
+    let output = run_seclusor(&[
+        "secrets",
+        "blob",
+        "rekey-batch",
+        blob.to_str().unwrap(),
+        "--json",
+        "--identity-file",
+        id.to_str().unwrap(),
+        "--recipient",
+        &recipient,
+    ]);
+    let stdout_str = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let stderr_str = String::from_utf8(output.stderr).expect("utf8 stderr");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout_str).unwrap_or_else(|_| panic!("stderr={stderr_str}"));
+    let entry = &parsed["files"][0];
+    assert_eq!(entry["status"], "not-age", "{parsed}");
+    assert!(
+        entry["error"]
+            .as_str()
+            .unwrap()
+            .contains("age header exceeds the limit of 72 recipient stanzas"),
+        "{parsed}"
+    );
+    assert!(
+        stderr_str.contains("age header exceeds the limit"),
+        "{stderr_str}"
+    );
+}

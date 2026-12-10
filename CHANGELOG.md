@@ -127,6 +127,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 - Update `p521` from yanked `0.14.0` to `0.14.1` for `RUSTSEC-2026-0662`, in
   the root and TypeScript native lockfiles.
+- Decryption refuses an age header larger than 128 KiB, with more than 512
+  lines or with more than 72 recipient stanzas, before the header is parsed
+  or any identity or passphrase is tried (`CryptoError::HeaderTooLarge`). A
+  header for 64 hybrid recipients is about 100 KB. The header must end with a
+  well-formed MAC line.
+- `encrypt` refuses more than 64 recipients (`CryptoError::TooManyRecipients`)
+  and checks its output against the decryption header limits before returning
+  it. `blob rekey-batch` reports a header over the limits by name.
 - Update `curve25519-dalek` on the Ed25519 signing path from `5.0.0` to `5.1.0`
   for `RUSTSEC-2026-0620` (AVX-512 backend scalar multiplication), and
   `pin-project-lite` from yanked `0.2.17` to `0.2.19`, in the root and

@@ -6,6 +6,8 @@ Seclusor is a security-sensitive library and tool for managing encrypted secrets
 
 - Strict schema and credential-shape validation
 - Size limits enforced before allocation (16 MiB decrypt, 1 MiB inline)
+- age headers are refused before parsing above 128 KiB, 512 lines or 72
+  recipient stanzas
 - Redaction-by-default for `secrets get` (requires `--reveal`)
 - Hidden-by-default terminal input for `secrets set --value-stdin` so typed
   secrets do not appear on screen; visible terminal entry requires
