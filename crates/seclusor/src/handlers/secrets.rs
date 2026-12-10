@@ -930,10 +930,10 @@ fn emit_structural_only_write_status(command: &str, source: DocumentSource) {
 
 pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
     let identities = resolve_identities(&args.identities, &args.passphrase, false)?;
-    let resolved = read_runtime_document_file(&args.file, &identities)?;
-    // Drift from the stored ciphertext; the recipients metadata only when
-    // there is no ciphertext yet.
-    let drift = document_ciphertext_drift(&args.file)?.or_else(|| {
+    let (resolved, bytes) = crate::io::read_runtime_document_snapshot(&args.file, &identities)?;
+    // Drift from the stored ciphertext of the same snapshot; the recipients
+    // metadata only when there is no ciphertext yet.
+    let drift = document_ciphertext_drift(&bytes)?.or_else(|| {
         resolved
             .secrets
             .recipients
@@ -969,17 +969,13 @@ pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
 /// Classic drift in a document's stored ciphertext: the bundle header, or the
 /// inline encrypted values that carry classic stanzas. `None` when there is
 /// none (including a plaintext document).
-fn document_ciphertext_drift(path: &Path) -> CliResult<Option<String>> {
-    use seclusor_core::constants::{INLINE_CIPHERTEXT_PREFIX, MAX_BUNDLE_CIPHERTEXT_BYTES};
-    let bytes = crate::io::read_file_with_limit(
-        path,
-        MAX_BUNDLE_CIPHERTEXT_BYTES.max(MAX_SECRETS_DOC_BYTES),
-    )?;
-    if seclusor_codec::is_bundle_ciphertext(&bytes) {
-        let census = seclusor_crypto::recipient_stanza_census(&bytes)?;
+fn document_ciphertext_drift(bytes: &[u8]) -> CliResult<Option<String>> {
+    use seclusor_core::constants::INLINE_CIPHERTEXT_PREFIX;
+    if seclusor_codec::is_bundle_ciphertext(bytes) {
+        let census = seclusor_crypto::recipient_stanza_census(bytes)?;
         return Ok(crate::pq_policy::classic_drift(census));
     }
-    let document = crate::io::secrets_from_bytes(&bytes)?;
+    let document = crate::io::secrets_from_bytes(bytes)?;
     let (mut classic_values, mut mixed_values) = (0usize, 0usize);
     for project in &document.projects {
         for credential in project.credentials.values() {
