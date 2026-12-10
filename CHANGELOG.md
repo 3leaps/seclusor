@@ -67,6 +67,15 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   kinds, which a rekey to a single-kind set replaces. The
   `--prior-recipient*` count check compares classic and hybrid stanzas
   separately.
+- Post-quantum recipient policy for CLI encryption. Encrypting to classic
+  (X25519-only) recipients prints one warning on stderr per command;
+  `--require-pq` or `SECLUSOR_REQUIRE_PQ=1` refuses it before anything is
+  written. `SECLUSOR_PQ_WARNINGS=SILENCE_I_KNOW_CLASSIC_IS_NOT_POST_QUANTUM`
+  silences the warning only. `secrets validate`, `secrets blob verify` and the
+  `blob rekey-batch` plan note classic or mixed recipients on stderr, and with
+  `--require-pq` `validate` and `blob verify` exit non-zero on them.
+  Decryption is unchanged. `AGE_PQC_REQUIRED` and `AGE_PQC_WARNINGS` have no
+  effect.
 
 ### Changed
 

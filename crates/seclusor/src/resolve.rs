@@ -67,6 +67,7 @@ pub(crate) fn resolve_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipien
         )));
     }
     seclusor_crypto::ensure_single_recipient_kind(&recipients)?;
+    crate::pq_policy::check_encryption_targets(&recipients)?;
 
     Ok(recipients)
 }

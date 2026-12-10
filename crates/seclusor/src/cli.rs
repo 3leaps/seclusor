@@ -10,6 +10,14 @@ use crate::DEFAULT_SECRETS_FILE;
 #[derive(Debug, Parser)]
 #[command(name = "seclusor", version)]
 pub(crate) struct Cli {
+    #[arg(
+        long,
+        global = true,
+        default_value_t = false,
+        help = "Refuse to encrypt to classic (X25519-only) recipients; also set by \
+                SECLUSOR_REQUIRE_PQ=1 (AGE_PQC_REQUIRED has no effect)"
+    )]
+    pub(crate) require_pq: bool,
     #[command(subcommand)]
     pub(crate) command: TopLevelCommand,
 }

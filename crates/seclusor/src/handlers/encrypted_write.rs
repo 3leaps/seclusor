@@ -65,6 +65,7 @@ pub(crate) fn ensure_inline_metadata_targets(prior_bytes: &[u8]) -> CliResult<()
     }) = serde_json::from_slice::<Metadata>(prior_bytes)
     {
         seclusor_core::validate::ensure_document_target_recipients(&recipients)?;
+        crate::pq_policy::check_encryption_target_strings(&recipients)?;
     }
     Ok(())
 }
@@ -106,7 +107,21 @@ pub(crate) fn refuse_plaintext_recipient_intent(
 ///
 /// `coverage_ok` is true when establishment is permitted for this write
 /// (bundle always; inline when no untouched encrypted fields remain).
+///
+/// The post-quantum recipient policy is applied to the resolved set.
 pub(crate) fn resolve_write_recipients(
+    document_recipients: Option<&[String]>,
+    explicit: Option<Vec<Recipient>>,
+    coverage_ok: bool,
+    allow_mismatch: bool,
+) -> CliResult<ResolvedWriteRecipients> {
+    let resolved =
+        resolve_write_recipient_set(document_recipients, explicit, coverage_ok, allow_mismatch)?;
+    crate::pq_policy::check_encryption_targets(&resolved.recipients)?;
+    Ok(resolved)
+}
+
+fn resolve_write_recipient_set(
     document_recipients: Option<&[String]>,
     explicit: Option<Vec<Recipient>>,
     coverage_ok: bool,

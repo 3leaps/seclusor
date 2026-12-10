@@ -419,7 +419,12 @@ fn validate_inline_with_identity_is_full_valid_empty_stderr() {
         String::from_utf8(output.stdout).expect("utf8 stdout"),
         "valid\n"
     );
-    assert_eq!(String::from_utf8(output.stderr).expect("utf8 stderr"), "");
+    // The only stderr is the classic-recipient drift note.
+    assert_eq!(
+        String::from_utf8(output.stderr).expect("utf8 stderr"),
+        "note: document has 1 classic (X25519) recipient, not post-quantum; \
+         rekey to hybrid (age1pq1...) recipients\n"
+    );
 }
 
 /// Build an inline-encrypted secrets file via the CLI for process-boundary tests.
@@ -592,7 +597,8 @@ fn blob_rekey_and_verify_stdout_purity_and_process_roundtrip() {
     assert!(enc.status.success());
     assert_eq!(String::from_utf8(enc.stdout).expect("utf8"), "");
 
-    // Verify with old identity: stdout is opening recipient + newline, stderr is empty.
+    // Verify with old identity: stdout is opening recipient + newline, stderr
+    // is only the classic-recipient drift note.
     let verify_old = run_seclusor(&[
         "secrets",
         "blob",
@@ -607,7 +613,11 @@ fn blob_rekey_and_verify_stdout_purity_and_process_roundtrip() {
         String::from_utf8(verify_old.stdout).expect("utf8"),
         format!("{old_recipient}\n")
     );
-    assert_eq!(String::from_utf8(verify_old.stderr).expect("utf8"), "");
+    assert_eq!(
+        String::from_utf8(verify_old.stderr).expect("utf8"),
+        "note: blob has 1 classic (X25519) recipient stanza, not post-quantum; \
+         rekey to hybrid (age1pq1...) recipients\n"
+    );
 
     // Rekey in place to new_recipient with pre-commit verification via --verify-identity-file.
     let rekey = run_seclusor(&[
@@ -677,7 +687,11 @@ fn blob_rekey_and_verify_stdout_purity_and_process_roundtrip() {
         String::from_utf8(verify_new.stdout).expect("utf8"),
         format!("{new_recipient}\n")
     );
-    assert_eq!(String::from_utf8(verify_new.stderr).expect("utf8"), "");
+    assert_eq!(
+        String::from_utf8(verify_new.stderr).expect("utf8"),
+        "note: blob has 1 classic (X25519) recipient stanza, not post-quantum; \
+         rekey to hybrid (age1pq1...) recipients\n"
+    );
 }
 
 #[test]

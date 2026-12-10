@@ -2297,11 +2297,12 @@ pub(crate) fn handle_blob_verify(args: BlobVerifyArgs) -> CliResult<()> {
     };
     let ciphertext =
         read_file_bounded_zeroizing(&args.input, limit, BLOB_MAX_CIPHERTEXT_HARD_BYTES)?;
-    let _stanzas = classify_blob_ciphertext_header(&ciphertext)?;
+    let census = classify_blob_ciphertext_header(&ciphertext)?;
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
     let (plaintext, opened_with) =
         decrypt_blob_recording_opening_identity(&ciphertext, &identities)?;
     drop(plaintext);
+    crate::pq_policy::report_drift("blob", crate::pq_policy::classic_drift(census))?;
     println!("{opened_with}");
     Ok(())
 }
@@ -9228,6 +9229,11 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
         };
 
         let stanzas_before = census_before.total();
+        if !args.apply {
+            if let Some(drift) = crate::pq_policy::classic_drift(census_before) {
+                eprintln!("drift {path_str}: {drift}");
+            }
+        }
 
         // Step 4: Try to decrypt with loaded identities.
         let (plaintext, opened_with) =

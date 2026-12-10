@@ -924,6 +924,11 @@ fn emit_structural_only_write_status(command: &str, source: DocumentSource) {
 pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
     let identities = resolve_identities(&args.identities, &args.passphrase, false)?;
     let resolved = read_runtime_document_file(&args.file, &identities)?;
+    let drift = resolved
+        .secrets
+        .recipients
+        .as_deref()
+        .and_then(crate::pq_policy::classic_metadata_drift);
     // resolve_runtime_document already validates appropriately. Re-check with
     // the mode-correct policy: Full loads may be decrypted working copies
     // (plaintext values + recipients) — structure only. Structural-only keeps
@@ -931,6 +936,7 @@ pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
     match resolved.mode {
         seclusor_codec::LoadMode::StructuralOnly => {
             validate_strict(&resolved.secrets)?;
+            crate::pq_policy::report_drift("document", drift)?;
             // Encoding/shape only — not authenticity or decryptability.
             println!("structural-only valid");
             eprintln!(
@@ -942,6 +948,7 @@ pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
         }
         seclusor_codec::LoadMode::Full => {
             seclusor_core::validate::validate_structure_strict(&resolved.secrets)?;
+            crate::pq_policy::report_drift("document", drift)?;
             println!("valid");
         }
     }
