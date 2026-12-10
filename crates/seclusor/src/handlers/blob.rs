@@ -2,9 +2,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use seclusor_core::validate::{compare_recipient_sets, RecipientSetRelation};
-use seclusor_crypto::{assert_identity_file_access, parse_recipients, Identity, Recipient};
+use seclusor_crypto::{
+    assert_identity_file_access, parse_recipients, Identity, Recipient, StanzaCensus,
+};
 use seclusor_keyring::{
     discover_recipients_from_file, find_identity_path_by_public_key,
     is_passphrase_protected_identity, load_identity_file_auto, KeyringError,
@@ -571,13 +574,17 @@ fn read_blob_input_for_rekey(
 }
 
 /// Classify a blob ciphertext header: refuse scrypt (passphrase), non-age, and
-/// non-X25519 recipient stanza inputs, and return the X25519 stanza count.
-fn classify_blob_ciphertext_header(ciphertext: &[u8]) -> CliResult<usize> {
+/// unsupported recipient stanza inputs, and return the stanza census.
+///
+/// Classic (X25519) and hybrid (ML-KEM-768 + X25519) stanzas are accepted,
+/// including both kinds in one header, which a rekey to a single-kind set
+/// replaces.
+fn classify_blob_ciphertext_header(ciphertext: &[u8]) -> CliResult<StanzaCensus> {
     match seclusor_crypto::is_scrypt_ciphertext(ciphertext) {
         Ok(true) => {
             return Err(CliError::Message(
                 "passphrase-encrypted (scrypt) blobs are not supported by `blob rekey` or \
-                 `blob verify`; convert to X25519 recipient mode first"
+                 `blob verify`; convert to recipient mode first"
                     .to_string(),
             ));
         }
@@ -591,21 +598,48 @@ fn classify_blob_ciphertext_header(ciphertext: &[u8]) -> CliResult<usize> {
             ));
         }
     }
-    let (x25519_stanzas, other_stanzas) = seclusor_crypto::count_recipient_stanzas(ciphertext)
+    let census = seclusor_crypto::recipient_stanza_census(ciphertext)
         .map_err(|_| CliError::Message("input is not a valid age ciphertext blob".to_string()))?;
-    if other_stanzas > 0 {
+    if census.scrypt > 0 || census.other > 0 {
         return Err(CliError::Message(
-            "input age header contains non-X25519 recipient stanzas; only X25519 recipient \
-             blobs are supported"
+            "input age header contains unsupported recipient stanzas; only X25519 and \
+             ML-KEM-768 + X25519 recipient blobs are supported"
                 .to_string(),
         ));
     }
-    if x25519_stanzas == 0 {
+    if census.total() == 0 {
         return Err(CliError::Message(
-            "input age header contains no X25519 recipient stanzas".to_string(),
+            "input age header contains no recipient stanzas".to_string(),
         ));
     }
-    Ok(x25519_stanzas)
+    Ok(census)
+}
+
+/// The stanza census a blob encrypted to exactly the asserted prior
+/// recipients carries.
+fn prior_recipient_census(prior: &[String]) -> CliResult<StanzaCensus> {
+    let recipients = prior
+        .iter()
+        .map(|r| Recipient::from_str(r))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(StanzaCensus::expected_for(&recipients))
+}
+
+/// Compare a blob's stanza census with the asserted prior recipients' census,
+/// per kind.
+fn prior_census_mismatch(expected: StanzaCensus, census: StanzaCensus) -> Option<String> {
+    (expected != census).then(|| {
+        format!(
+            "asserted prior recipients ({}) do not match input blob age header stanzas ({})",
+            describe_kinds(expected),
+            describe_kinds(census)
+        )
+    })
+}
+
+/// "2 classic, 1 hybrid" — the recipient kinds of an accepted census.
+fn describe_kinds(census: StanzaCensus) -> String {
+    format!("{} classic, {} hybrid", census.classic, census.hybrid)
 }
 
 /// Post-encrypt tripwire: the rekeyed header must hold exactly one stanza per
@@ -1846,7 +1880,7 @@ enum BlobDeltaNotice {
         removed: Vec<String>,
     },
     Indeterminate {
-        stanzas_before: usize,
+        stanzas_before: StanzaCensus,
         opened_with: String,
         target: Vec<String>,
     },
@@ -1855,17 +1889,13 @@ enum BlobDeltaNotice {
 fn evaluate_blob_rekey_delta_policy(
     prior_recipients: Option<&[String]>,
     target_recipients: &[String],
-    stanzas_before: usize,
+    stanzas_before: StanzaCensus,
     opened_with: &str,
     allow_recipient_mismatch: bool,
 ) -> CliResult<BlobDeltaNotice> {
     if let Some(prior) = prior_recipients {
-        if stanzas_before != prior.len() {
-            return Err(CliError::Message(format!(
-                "asserted prior recipient count ({}) does not match input blob age header \
-                 stanza count ({stanzas_before}); refusing rekey",
-                prior.len()
-            )));
+        if let Some(msg) = prior_census_mismatch(prior_recipient_census(prior)?, stanzas_before) {
+            return Err(CliError::Message(format!("{msg}; refusing rekey")));
         }
         if !prior.iter().any(|r| r == opened_with) {
             return Err(CliError::Message(format!(
@@ -1921,9 +1951,10 @@ fn emit_blob_delta_notice(notice: &BlobDeltaNotice) {
             target,
         } => {
             eprintln!(
-                "warning: recipient-set comparison was indeterminate (input header X25519 \
-                 stanzas: {stanzas_before}, opened_with: {opened_with}); age headers do not \
-                 identify other recipients or detect re-grants"
+                "warning: recipient-set comparison was indeterminate (input header \
+                 stanzas: {}, opened_with: {opened_with}); age headers do not identify other \
+                 recipients or detect re-grants",
+                describe_kinds(*stanzas_before)
             );
             eprintln!("target recipients: {}", target.join(", "));
         }
@@ -2742,7 +2773,7 @@ fn recover_pending_windows_displaced_blobs_in_dir(
     recursive: bool,
     state_path: Option<&Path>,
     write_recipients_path: Option<&Path>,
-    target_stanza_count: usize,
+    target_census: StanzaCensus,
     all_identities: &[Identity],
     target_verify_candidates: &[Identity],
     retired_source_identities: &[Identity],
@@ -2854,7 +2885,7 @@ fn recover_pending_windows_displaced_blobs_in_dir(
                 windows_dacl::recover_displaced_blob_windows_entry_in_dir(
                     &dir_handle,
                     std::ffi::OsStr::new(restored_leaf),
-                    target_stanza_count,
+                    target_census,
                     all_identities,
                     target_verify_candidates,
                     retired_source_identities,
@@ -2885,7 +2916,7 @@ fn recover_pending_windows_displaced_blobs_in_dir(
                     true,
                     state_path,
                     write_recipients_path,
-                    target_stanza_count,
+                    target_census,
                     all_identities,
                     target_verify_candidates,
                     retired_source_identities,
@@ -2903,7 +2934,7 @@ fn recover_pending_windows_displaced_for_file_in_parent(
     leaf_os: &std::ffi::OsStr,
     state_path: Option<&Path>,
     write_recipients_path: Option<&Path>,
-    target_stanza_count: usize,
+    target_census: StanzaCensus,
     all_identities: &[Identity],
     target_verify_candidates: &[Identity],
     retired_source_identities: &[Identity],
@@ -2992,7 +3023,7 @@ fn recover_pending_windows_displaced_for_file_in_parent(
                     windows_dacl::recover_displaced_blob_windows_entry_in_dir(
                         &parent_dir,
                         std::ffi::OsStr::new(restored_leaf),
-                        target_stanza_count,
+                        target_census,
                         all_identities,
                         target_verify_candidates,
                         retired_source_identities,
@@ -3006,7 +3037,7 @@ fn recover_pending_windows_displaced_for_file_in_parent(
     windows_dacl::recover_displaced_blob_windows_entry_in_dir(
         &parent_dir,
         leaf_os,
-        target_stanza_count,
+        target_census,
         all_identities,
         target_verify_candidates,
         retired_source_identities,
@@ -3017,7 +3048,7 @@ fn recover_pending_windows_displaced_for_file_in_parent(
             windows_dacl::recover_displaced_blob_windows_entry_in_dir(
                 &parent_dir,
                 canon_leaf,
-                target_stanza_count,
+                target_census,
                 all_identities,
                 target_verify_candidates,
                 retired_source_identities,
@@ -3031,7 +3062,7 @@ fn recover_pending_windows_displaced_for_file_in_parent(
 #[cfg(windows)]
 fn recover_pending_windows_displaced_blobs(
     args: &BlobRekeyBatchArgs,
-    target_stanza_count: usize,
+    target_census: StanzaCensus,
     all_identities: &[Identity],
     target_verify_candidates: &[Identity],
     retired_source_identities: &[Identity],
@@ -3063,7 +3094,7 @@ fn recover_pending_windows_displaced_blobs(
                 leaf_os,
                 args.state.as_deref(),
                 args.write_recipients.as_deref(),
-                target_stanza_count,
+                target_census,
                 all_identities,
                 target_verify_candidates,
                 retired_source_identities,
@@ -3085,7 +3116,7 @@ fn recover_pending_windows_displaced_blobs(
             args.recursive,
             args.state.as_deref(),
             args.write_recipients.as_deref(),
-            target_stanza_count,
+            target_census,
             all_identities,
             target_verify_candidates,
             retired_source_identities,
@@ -4564,7 +4595,7 @@ mod windows_dacl {
         super::classify_blob_ciphertext_header(&buf).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "displaced Windows blob entry is not a valid age X25519 ciphertext",
+                "displaced Windows blob entry is not a valid recipient-mode age ciphertext",
             )
         })?;
         Ok(buf)
@@ -5530,7 +5561,7 @@ mod windows_dacl {
     ///   `leaf_name`.
     /// - When BOTH `leaf_name` and `.seclusor-displaced-<leaf_name>` exist, authenticates
     ///   the surviving live `leaf_name` (protected owner-only DACL, `nlink == 1`,
-    ///   `stanzas == target_stanza_count`, decrypts under `target_verify_candidates` to
+    ///   `stanzas == target_census`, decrypts under `target_verify_candidates` to
     ///   the exact same plaintext as `displaced_file`, is not a secrets bundle document,
     ///   and is not decryptable by `retired_source_identities`) BEFORE deleting
     ///   `displaced_file`; if verification is unavailable or fails, preserves both files
@@ -5538,7 +5569,7 @@ mod windows_dacl {
     pub(super) fn recover_displaced_blob_windows_entry_in_dir(
         parent_dir: &File,
         leaf_name: &std::ffi::OsStr,
-        target_stanza_count: usize,
+        target_census: super::StanzaCensus,
         all_identities: &[super::Identity],
         target_verify_candidates: &[super::Identity],
         retired_source_identities: &[super::Identity],
@@ -5631,17 +5662,17 @@ mod windows_dacl {
                                 "surviving Windows blob entry exceeds hard size limit",
                             ));
                         }
-                        let live_stanzas =
+                        let live_census =
                             super::classify_blob_ciphertext_header(&live_bytes).map_err(|_| {
                                 io::Error::new(
                                     io::ErrorKind::InvalidData,
-                                    "surviving Windows blob entry is not a valid age X25519 ciphertext",
+                                    "surviving Windows blob entry is not a valid recipient-mode age ciphertext",
                                 )
                             })?;
-                        if live_stanzas != target_stanza_count {
+                        if live_census != target_census {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                "surviving Windows blob stanza count does not match target recipient count",
+                                "surviving Windows blob stanzas do not match the target recipients",
                             ));
                         }
                         let live_pt = seclusor_crypto::decrypt_zeroizing(
@@ -8564,6 +8595,11 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
     let target_recipients = resolve_recipients(&args.recipients)?;
     let target_strings = recipient_strings(&target_recipients);
     let prior_strings = resolve_prior_recipients(&args.prior_recipients)?;
+    let prior_census = prior_strings
+        .as_deref()
+        .map(prior_recipient_census)
+        .transpose()?;
+    let target_census = StanzaCensus::expected_for(&target_recipients);
 
     // Single identity resolution for the entire batch (one passphrase read).
     let (identities, mut identity_paths) =
@@ -8611,7 +8647,7 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
     if args.apply {
         recover_pending_windows_displaced_blobs(
             &args,
-            target_recipients.len(),
+            target_census,
             &identities,
             &target_verify_candidates,
             &retired_source_identities,
@@ -8633,7 +8669,7 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
                     leaf_os,
                     args.state.as_deref(),
                     args.write_recipients.as_deref(),
-                    target_recipients.len(),
+                    target_census,
                     &identities,
                     &target_verify_candidates,
                     &retired_source_identities,
@@ -8827,7 +8863,7 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
                         windows_dacl::recover_displaced_blob_windows_entry_in_dir(
                             &parent_dir,
                             leaf_os,
-                            target_recipients.len(),
+                            target_census,
                             &identities,
                             &target_verify_candidates,
                             &retired_source_identities,
@@ -8915,13 +8951,13 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
                                 "on-disk blob matched journal sha256_after for {path_str}, but its in_progress replacement did not complete displaced-inode link-count verification (old ciphertext may retain a surviving hardlink); inspect and resolve before resuming"
                             )));
                         }
-                        let stanzas_now = classify_blob_ciphertext_header(&prior_snapshot.bytes)?;
-                        if stanzas_now != target_recipients.len()
-                            || rec.stanzas_after != target_recipients.len()
+                        let census_now = classify_blob_ciphertext_header(&prior_snapshot.bytes)?;
+                        if census_now != target_census || rec.stanzas_after != target_census.total()
                         {
                             return Err(CliError::Message(format!(
-                                "on-disk blob matched journal sha256_after but its X25519 stanza count ({stanzas_now}) does not match target recipient count ({})",
-                                target_recipients.len()
+                                "on-disk blob matched journal sha256_after but its stanzas ({}) do not match the target recipients ({})",
+                                describe_kinds(census_now),
+                                describe_kinds(target_census)
                             )));
                         }
                         if target_verify_candidates.is_empty() {
@@ -9167,8 +9203,8 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
             }
         }
 
-        let stanzas_before = match classify_blob_ciphertext_header(&prior_snapshot.bytes) {
-            Ok(n) => n,
+        let census_before = match classify_blob_ciphertext_header(&prior_snapshot.bytes) {
+            Ok(census) => census,
             Err(err) => {
                 summary.skipped += 1;
                 let msg = err.to_string();
@@ -9190,6 +9226,8 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
                 continue;
             }
         };
+
+        let stanzas_before = census_before.total();
 
         // Step 4: Try to decrypt with loaded identities.
         let (plaintext, opened_with) =
@@ -9243,18 +9281,15 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
 
         // Step 6: Evaluate `--prior-*` tripwires and delta policy.
         if let Some(prior) = prior_strings.as_deref() {
-            if stanzas_before != prior.len() || !prior.iter().any(|r| r == &opened_with) {
+            let census_msg =
+                prior_census.and_then(|expected| prior_census_mismatch(expected, census_before));
+            if census_msg.is_some() || !prior.iter().any(|r| r == &opened_with) {
                 drop(plaintext);
-                let msg = if stanzas_before != prior.len() {
-                    format!(
-                        "asserted prior recipient count ({}) does not match input blob age header stanza count ({stanzas_before})",
-                        prior.len()
-                    )
-                } else {
+                let msg = census_msg.unwrap_or_else(|| {
                     format!(
                         "opening identity {opened_with} is not in the asserted prior recipient set"
                     )
-                };
+                });
                 if args.apply {
                     summary.failed += 1;
                 } else {
@@ -9285,7 +9320,7 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
         let delta_notice = match evaluate_blob_rekey_delta_policy(
             prior_strings.as_deref(),
             &target_strings,
-            stanzas_before,
+            census_before,
             &opened_with,
             allow_recipient_mismatch,
         ) {
@@ -10108,7 +10143,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (id1_path, r1) = blob_fixture_identity_and_recipient(dir.path());
         let id2_path = dir.path().join("blob-identity2.txt");
-        let gen2 = seclusor_keyring::generate_identity_file(&id2_path).expect("gen2");
+        let gen2 = seclusor_keyring::generate_identity_file(
+            &id2_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen2");
         let r2: seclusor_keyring::Recipient = gen2.recipient.parse().expect("parse r2");
 
         let input = dir.path().join("shared.txt");
@@ -10165,7 +10204,11 @@ mod tests {
         let (_, recipient) = blob_fixture_identity_and_recipient(dir.path());
 
         let wrong_id_path = dir.path().join("wrong-identity.txt");
-        seclusor_keyring::generate_identity_file(&wrong_id_path).expect("gen wrong");
+        seclusor_keyring::generate_identity_file(
+            &wrong_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen wrong");
 
         let input = dir.path().join("target.txt");
         fs::write(&input, "secret data").expect("write");
@@ -10601,9 +10644,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let keep_id_path = dir.path().join("keep-identity.txt");
-        let keep_gen = seclusor_keyring::generate_identity_file(&keep_id_path).expect("gen keep");
+        let keep_gen = seclusor_keyring::generate_identity_file(
+            &keep_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen keep");
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let blob_path = dir.path().join("pack.age");
         let initial_ct = seclusor_crypto::encrypt(
@@ -10717,9 +10768,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let other_id_path = dir.path().join("other-identity.txt");
-        let other_gen = seclusor_keyring::generate_identity_file(&other_id_path).expect("gen");
+        let other_gen = seclusor_keyring::generate_identity_file(
+            &other_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen");
         let third_id_path = dir.path().join("third-identity.txt");
-        let third_gen = seclusor_keyring::generate_identity_file(&third_id_path).expect("gen3");
+        let third_gen = seclusor_keyring::generate_identity_file(
+            &third_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen3");
 
         let blob_path = dir.path().join("pack.age");
         let ct = seclusor_crypto::encrypt(
@@ -10783,7 +10842,10 @@ mod tests {
             true,
         )
         .expect_err("stanza count mismatch against prior must refuse");
-        assert!(err_count.to_string().contains("stanza count"));
+        assert!(err_count.to_string().contains(
+            "asserted prior recipients (1 classic, 0 hybrid) do not match input blob \
+                       age header stanzas (2 classic, 0 hybrid)"
+        ));
 
         // 3. opened_with not in asserted prior set refuses even when stanza count matches.
         let err_opened = handle_blob_rekey_with_policy(
@@ -10857,7 +10919,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let blob_path = dir.path().join("pack.age");
         let ct = seclusor_crypto::encrypt(b"payload", std::slice::from_ref(&old_r)).expect("enc");
@@ -10896,9 +10962,12 @@ mod tests {
         // Passphrase-protected verify identity refuses with actionable remedy.
         let protected_verify_path = dir.path().join("protected-verify.txt");
         let pp = secrecy::SecretString::from("test-passphrase-123".to_owned());
-        let prot_gen =
-            seclusor_keyring::generate_identity_file_with_passphrase(&protected_verify_path, &pp)
-                .expect("gen protected");
+        let prot_gen = seclusor_keyring::generate_identity_file_with_passphrase(
+            &protected_verify_path,
+            &pp,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen protected");
         let err_prot = handle_blob_rekey_with_policy(
             BlobRekeyArgs {
                 input: blob_path.clone(),
@@ -11300,7 +11369,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_verify_and_rekey_accept_ascii_armored_x25519_and_refuse_mixed_non_x25519_stanzas() {
+    fn blob_verify_and_rekey_accept_ascii_armored_x25519_and_refuse_unsupported_stanzas() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (id_path, recipient) = blob_fixture_identity_and_recipient(dir.path());
         let id: seclusor_crypto::Identity = fs::read_to_string(&id_path)
@@ -11413,8 +11482,10 @@ mod tests {
             },
             passphrase: PassphraseArgs::default(),
         })
-        .expect_err("mixed non-X25519 recipient stanza must be refused");
-        assert!(err_mixed.to_string().contains("non-X25519"));
+        .expect_err("an unsupported recipient stanza must be refused");
+        assert!(err_mixed
+            .to_string()
+            .contains("unsupported recipient stanzas"));
 
         // Direct unit checks on refuse_if_secrets_bundle_document for partial/malformed/unknown/wrong-type JSON inputs:
         // None of these are valid seclusor bundle documents, so they must return Ok(()) cleanly.
@@ -11531,6 +11602,260 @@ mod tests {
         assert_eq!(sum_obj.len(), sum_req.len());
     }
 
+    const MIXED_FIXTURE: &str = include_str!("../../tests/fixtures/mixed-recipients/mixed.age");
+    const MIXED_CLASSIC_IDENTITY: &str =
+        include_str!("../../tests/fixtures/mixed-recipients/classic-identity.txt");
+    const MIXED_HYBRID_IDENTITY: &str =
+        include_str!("../../tests/fixtures/mixed-recipients/hybrid-identity.txt");
+    const MIXED_PAYLOAD: &[u8] = b"mixed-recipient fixture payload\n";
+
+    fn identity_from_file_text(text: &str) -> Identity {
+        text.lines()
+            .find(|l| l.starts_with("AGE-SECRET-KEY-"))
+            .expect("key line")
+            .parse()
+            .expect("parse identity")
+    }
+
+    fn rekey_args(
+        input: PathBuf,
+        identity_files: Vec<PathBuf>,
+        targets: Vec<String>,
+        prior: Vec<String>,
+    ) -> BlobRekeyArgs {
+        BlobRekeyArgs {
+            input,
+            output: None,
+            write_recipients: None,
+            allow_self_lockout: true,
+            allow_large: false,
+            recipients: RecipientArgs {
+                recipients: targets,
+                recipient_files: vec![],
+                recipient_env_var: None,
+            },
+            prior_recipients: PriorRecipientArgs {
+                prior_recipients: prior,
+                prior_recipient_files: vec![],
+            },
+            identities: IdentityArgs {
+                identity_files,
+                identity_public_key: None,
+            },
+            verify_identities: VerifyIdentityArgs::default(),
+            passphrase: PassphraseArgs::default(),
+        }
+    }
+
+    fn verify_with(input: &Path, identity_file: &Path) -> CliResult<()> {
+        handle_blob_verify(BlobVerifyArgs {
+            input: input.to_path_buf(),
+            allow_large: false,
+            identities: IdentityArgs {
+                identity_files: vec![identity_file.to_path_buf()],
+                identity_public_key: None,
+            },
+            passphrase: PassphraseArgs::default(),
+        })
+    }
+
+    #[test]
+    fn blob_verify_and_rekey_read_hybrid_blobs_and_check_prior_kinds() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hybrid = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid_r = hybrid.to_public();
+        let id_path = dir.path().join("hybrid-identity.txt");
+        write_private_file(
+            &id_path,
+            &format!("{}\n", seclusor_crypto::identity_to_string(&hybrid)),
+        );
+        let classic_r = Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public();
+
+        let blob = dir.path().join("hybrid.age");
+        let ct = seclusor_crypto::encrypt(b"hybrid-payload", std::slice::from_ref(&hybrid_r))
+            .expect("encrypt");
+        fs::write(&blob, &ct).expect("write blob");
+
+        verify_with(&blob, &id_path).expect("verify must accept a hybrid blob");
+
+        // Same count, different kind: the prior assertion does not match.
+        let err = handle_blob_rekey(rekey_args(
+            blob.clone(),
+            vec![id_path.clone()],
+            vec![hybrid_r.to_string()],
+            vec![classic_r.to_string()],
+        ))
+        .expect_err("a classic prior recipient must not match a hybrid stanza");
+        assert!(err.to_string().contains(
+            "asserted prior recipients (1 classic, 0 hybrid) do not match input blob age header \
+             stanzas (0 classic, 1 hybrid)"
+        ));
+        assert_eq!(
+            fs::read(&blob).unwrap(),
+            ct,
+            "refusal leaves the blob unchanged"
+        );
+
+        handle_blob_rekey(rekey_args(
+            blob.clone(),
+            vec![id_path.clone()],
+            vec![hybrid_r.to_string()],
+            vec![hybrid_r.to_string()],
+        ))
+        .expect("rekey must accept a hybrid blob");
+        let rekeyed = fs::read(&blob).unwrap();
+        assert_ne!(rekeyed, ct);
+        assert_eq!(
+            seclusor_crypto::recipient_stanza_census(&rekeyed).expect("census"),
+            StanzaCensus::expected_for(std::slice::from_ref(&hybrid_r))
+        );
+        assert_eq!(
+            seclusor_crypto::decrypt(&rekeyed, std::slice::from_ref(&hybrid)).expect("decrypt"),
+            b"hybrid-payload"
+        );
+    }
+
+    #[test]
+    fn blob_verify_and_rekey_accept_a_mixed_recipient_header() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let classic = identity_from_file_text(MIXED_CLASSIC_IDENTITY);
+        let hybrid = identity_from_file_text(MIXED_HYBRID_IDENTITY);
+        let (classic_r, hybrid_r) = (classic.to_public(), hybrid.to_public());
+        assert_eq!(
+            (classic_r.kind(), hybrid_r.kind()),
+            (
+                seclusor_crypto::RecipientKind::Classic,
+                seclusor_crypto::RecipientKind::Hybrid
+            )
+        );
+        assert_eq!(
+            seclusor_crypto::recipient_stanza_census(MIXED_FIXTURE.as_bytes()).expect("census"),
+            StanzaCensus {
+                classic: 1,
+                hybrid: 1,
+                ..StanzaCensus::default()
+            },
+            "the fixture header holds one stanza of each kind"
+        );
+
+        let classic_path = dir.path().join("classic-identity.txt");
+        let hybrid_path = dir.path().join("hybrid-identity.txt");
+        write_private_file(&classic_path, MIXED_CLASSIC_IDENTITY);
+        write_private_file(&hybrid_path, MIXED_HYBRID_IDENTITY);
+        let blob = dir.path().join("mixed.age");
+        fs::write(&blob, MIXED_FIXTURE).expect("write blob");
+
+        verify_with(&blob, &classic_path).expect("verify opens a mixed blob as classic");
+        verify_with(&blob, &hybrid_path).expect("verify opens a mixed blob as hybrid");
+
+        // Asserting only the hybrid recipient does not match the header.
+        let err = handle_blob_rekey(rekey_args(
+            blob.clone(),
+            vec![hybrid_path.clone()],
+            vec![hybrid_r.to_string()],
+            vec![hybrid_r.to_string()],
+        ))
+        .expect_err("prior set missing the classic recipient must refuse");
+        assert!(err.to_string().contains(
+            "asserted prior recipients (0 classic, 1 hybrid) do not match input blob age header \
+             stanzas (1 classic, 1 hybrid)"
+        ));
+        assert_eq!(fs::read(&blob).unwrap(), MIXED_FIXTURE.as_bytes());
+
+        // A rekey to a single-kind set replaces the mixed header.
+        handle_blob_rekey_with_policy(
+            rekey_args(
+                blob.clone(),
+                vec![classic_path.clone()],
+                vec![hybrid_r.to_string()],
+                vec![classic_r.to_string(), hybrid_r.to_string()],
+            ),
+            true,
+        )
+        .expect("rekey of a mixed blob to a hybrid set");
+        let rekeyed = fs::read(&blob).unwrap();
+        assert_eq!(
+            seclusor_crypto::recipient_stanza_census(&rekeyed).expect("census"),
+            StanzaCensus::expected_for(std::slice::from_ref(&hybrid_r))
+        );
+        assert_eq!(
+            seclusor_crypto::decrypt(&rekeyed, std::slice::from_ref(&hybrid)).expect("decrypt"),
+            MIXED_PAYLOAD
+        );
+        assert!(seclusor_crypto::decrypt(&rekeyed, std::slice::from_ref(&classic)).is_err());
+    }
+
+    #[test]
+    fn blob_rekey_batch_rekeys_a_mixed_recipient_blob() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hybrid = identity_from_file_text(MIXED_HYBRID_IDENTITY);
+        let hybrid_r = hybrid.to_public();
+        let hybrid_path = dir.path().join("hybrid-identity.txt");
+        write_private_file(&hybrid_path, MIXED_HYBRID_IDENTITY);
+        let packs = dir.path().join("packs");
+        fs::create_dir_all(&packs).expect("mkdir");
+        let blob = packs.join("mixed.age");
+        fs::write(&blob, MIXED_FIXTURE).expect("write blob");
+        let state = dir.path().join("state.json");
+
+        let batch_args = || BlobRekeyBatchArgs {
+            files: vec![],
+            dir: Some(packs.clone()),
+            glob: "*.age".to_string(),
+            recursive: false,
+            apply: true,
+            state: Some(state.clone()),
+            backup: false,
+            fail_fast: true,
+            json: false,
+            write_recipients: None,
+            allow_self_lockout: false,
+            allow_large: false,
+            recipients: RecipientArgs {
+                recipients: vec![hybrid_r.to_string()],
+                recipient_files: vec![],
+                recipient_env_var: None,
+            },
+            prior_recipients: PriorRecipientArgs::default(),
+            identities: IdentityArgs {
+                identity_files: vec![hybrid_path.clone()],
+                identity_public_key: None,
+            },
+            verify_identities: VerifyIdentityArgs::default(),
+            passphrase: PassphraseArgs::default(),
+        };
+        handle_blob_rekey_batch_with_policy(batch_args(), true)
+            .expect("batch apply over a mixed blob");
+
+        let rekeyed = fs::read(&blob).unwrap();
+        assert_eq!(
+            seclusor_crypto::recipient_stanza_census(&rekeyed).expect("census"),
+            StanzaCensus::expected_for(std::slice::from_ref(&hybrid_r))
+        );
+        assert_eq!(
+            seclusor_crypto::decrypt(&rekeyed, std::slice::from_ref(&hybrid)).expect("decrypt"),
+            MIXED_PAYLOAD
+        );
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state).expect("state")).expect("state json");
+        let record = journal["records"]
+            .as_object()
+            .and_then(|records| records.values().next())
+            .expect("one record");
+        assert_eq!(record["status"], "rekeyed");
+        assert_eq!(record["stanzas_before"], 2);
+        assert_eq!(record["stanzas_after"], 1);
+
+        // A second run resumes from the journal: the hybrid census matches
+        // the target, so the blob is already done and is not re-encrypted.
+        handle_blob_rekey_batch_with_policy(batch_args(), true).expect("resume");
+        assert_eq!(
+            fs::read(&blob).unwrap(),
+            rekeyed,
+            "already-done blob is unchanged"
+        );
+    }
+
     #[test]
     fn blob_verify_refuses_an_oversized_age_header_before_parsing() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -11564,10 +11889,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let other_id_path = dir.path().join("other-identity.txt");
-        let other_gen = seclusor_keyring::generate_identity_file(&other_id_path).expect("gen");
+        let other_gen = seclusor_keyring::generate_identity_file(
+            &other_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen");
         let other_r: seclusor_crypto::Recipient = other_gen.recipient.parse().expect("parse");
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let packs_dir = dir.path().join("packs");
         fs::create_dir_all(&packs_dir).expect("mkdir packs");
@@ -11671,10 +12004,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (old_id_path, old_r) = blob_fixture_identity_and_recipient(dir.path());
         let other_id_path = dir.path().join("other-identity.txt");
-        let other_gen = seclusor_keyring::generate_identity_file(&other_id_path).expect("gen");
+        let other_gen = seclusor_keyring::generate_identity_file(
+            &other_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen");
         let other_r: seclusor_crypto::Recipient = other_gen.recipient.parse().expect("parse");
         let new_id_path = dir.path().join("new-identity.txt");
-        let new_gen = seclusor_keyring::generate_identity_file(&new_id_path).expect("gen new");
+        let new_gen = seclusor_keyring::generate_identity_file(
+            &new_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen new");
 
         let packs_dir = dir.path().join("packs");
         fs::create_dir_all(&packs_dir).expect("mkdir packs");
@@ -12768,7 +13109,11 @@ mod tests {
         // Disallow --state with --allow-self-lockout when no target-set verification identity
         // is provided, and reject a journal authenticated only by a retired source key.
         let rotated_id_path = dir.path().join("rotated-target-id.txt");
-        let rotated_gen = seclusor_keyring::generate_identity_file(&rotated_id_path).unwrap();
+        let rotated_gen = seclusor_keyring::generate_identity_file(
+            &rotated_id_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .unwrap();
         let err_lockout_state = handle_blob_rekey_batch(BlobRekeyBatchArgs {
             files: vec![blob_path.clone()],
             dir: None,

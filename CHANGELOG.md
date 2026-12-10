@@ -62,6 +62,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   and identities, and `secrets blob rekey` and `secrets blob rekey-batch` can
   rekey blobs to hybrid recipients. Commands refuse a target recipient set that
   mixes classic and hybrid keys when they resolve it.
+- `secrets blob verify`, `secrets blob rekey` and `secrets blob rekey-batch`
+  read blobs with hybrid recipient stanzas, including a header holding both
+  kinds, which a rekey to a single-kind set replaces. The
+  `--prior-recipient*` count check compares classic and hybrid stanzas
+  separately.
 
 ### Changed
 
@@ -91,6 +96,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `encrypt_with_passphrase_armored_into` and
   `decrypt_armored_with_passphrase_bounded`. File formats and the FFI, Go and
   TypeScript function signatures are unchanged.
+- Age-encrypted signing-key files may be up to 256 KiB (previously 64 KiB),
+  which holds 64 hybrid recipients. `keys signing generate` and
+  `seclusor_sign::generate_signing_key_file` refuse to write a larger file,
+  with `SignError::SigningKeyFileTooLarge`.
+- **Breaking (Rust API):** `seclusor_keyring::generate_identity`,
+  `generate_identity_file` and `generate_identity_file_with_passphrase` take a
+  `RecipientKind` and generate a classic or hybrid identity accordingly.
 - Passphrase encryption (protected identity files and passphrase bundles) uses
   a fixed scrypt work factor of 18 instead of one timed on the local machine,
   and decryption accepts work factors up to 22 regardless of machine speed or

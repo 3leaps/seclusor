@@ -484,15 +484,6 @@ pub fn count_x25519_recipient_stanzas(ciphertext: &[u8]) -> Result<usize> {
     Ok(recipient_stanza_census(ciphertext)?.classic)
 }
 
-/// Count `(x25519_stanzas, non_x25519_recipient_stanzas)` in an age ciphertext header.
-///
-/// Every stanza other than X25519 (hybrid, scrypt and any other tag) counts
-/// in the second value. Grease stanzas are not counted.
-pub fn count_recipient_stanzas(ciphertext: &[u8]) -> Result<(usize, usize)> {
-    let census = recipient_stanza_census(ciphertext)?;
-    Ok((census.classic, census.hybrid + census.scrypt + census.other))
-}
-
 /// Count X25519 stanzas in a `sec:age:v1:<base64>` inline ciphertext value.
 pub fn count_inline_x25519_recipient_stanzas(inline_ciphertext: &str) -> Result<usize> {
     let raw = decode_inline_ciphertext(inline_ciphertext)?;
@@ -1147,14 +1138,11 @@ mod tests {
         let census = recipient_stanza_census(&ct).expect("census");
         assert_eq!(census, StanzaCensus::expected_for(&classic));
         assert_eq!((census.classic, census.hybrid, census.total()), (2, 0, 2));
-        assert_eq!(count_recipient_stanzas(&ct).expect("count"), (2, 0));
 
         let ct = encrypt(b"x", &hybrid).expect("hybrid");
         let census = recipient_stanza_census(&ct).expect("census");
         assert_eq!(census, StanzaCensus::expected_for(&hybrid));
         assert_eq!((census.classic, census.hybrid, census.total()), (0, 3, 3));
-        // Legacy counter: hybrid stanzas are not X25519.
-        assert_eq!(count_recipient_stanzas(&ct).expect("count"), (0, 3));
         assert_eq!(
             recipient_stanza_census(&armor(&ct)).expect("armored census"),
             census
@@ -1169,8 +1157,6 @@ mod tests {
         let ct = encrypt_with_passphrase(b"x", "census").expect("scrypt");
         let census = recipient_stanza_census(&ct).expect("census");
         assert_eq!((census.scrypt, census.total()), (1, 1));
-        // Legacy counter: scrypt stanzas are not X25519.
-        assert_eq!(count_recipient_stanzas(&ct).expect("count"), (0, 1));
     }
 
     #[test]
@@ -1194,8 +1180,6 @@ mod tests {
             }
         );
         assert_eq!(census.to_string(), "classic 1, hybrid 1, scrypt 1, other 1");
-        // Legacy counter: everything that is not X25519, grease excluded.
-        assert_eq!(count_recipient_stanzas(header).expect("count"), (1, 3));
     }
 
     #[test]

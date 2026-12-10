@@ -76,10 +76,11 @@ pub(crate) fn handle_keys_command(command: KeysSubcommand) -> CliResult<()> {
 }
 
 pub(crate) fn handle_identity_generate(args: IdentityGenerateArgs) -> CliResult<()> {
+    let kind = seclusor_crypto::RecipientKind::Classic;
     let passphrase = resolve_passphrase(&args.passphrase, true)?;
     let generated = match passphrase {
-        Some(pp) => generate_identity_file_with_passphrase(&args.output, &pp)?,
-        None => generate_identity_file(&args.output)?,
+        Some(pp) => generate_identity_file_with_passphrase(&args.output, &pp, kind)?,
+        None => generate_identity_file(&args.output, kind)?,
     };
     println!("{}", generated.recipient);
     Ok(())
@@ -480,7 +481,12 @@ mod tests {
         fs::create_dir(&id_dir).expect("id dir");
         let path = id_dir.join("identity.txt");
         let old = secrecy::SecretString::from("old-pass-mike");
-        let generated = generate_identity_file_with_passphrase(&path, &old).expect("generate");
+        let generated = generate_identity_file_with_passphrase(
+            &path,
+            &old,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate");
         let retained = fs::read(&path).expect("retain copy");
         let recipient: seclusor_crypto::Recipient = generated.recipient.parse().expect("recipient");
         let ciphertext = seclusor_crypto::encrypt(b"payload", &[recipient]).expect("encrypt");
@@ -566,6 +572,7 @@ mod tests {
         generate_identity_file_with_passphrase(
             &path,
             &secrecy::SecretString::from("right-pass-papa"),
+            seclusor_crypto::RecipientKind::Classic,
         )
         .expect("generate");
         let original = fs::read(&path).unwrap();

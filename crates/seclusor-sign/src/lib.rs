@@ -29,7 +29,9 @@ const SIGNING_KEY_SCHEMA: &str = "seclusor.signing-key.v1";
 const SIGNING_ALGORITHM: &str = "Ed25519";
 const DIGEST_ALGORITHM: &str = "SHA-256";
 const DOMAIN_SEPARATOR: &[u8] = b"seclusor.signature.v1\x00";
-const MAX_SIGNING_KEY_FILE_BYTES: u64 = 64 * 1024;
+/// Signing-key files hold one age stanza per recipient; at 64 hybrid
+/// recipients a file is about 105 KB.
+const MAX_SIGNING_KEY_FILE_BYTES: u64 = 256 * 1024;
 const MAX_REPO_ROOT_SEARCH_DEPTH: usize = 32;
 
 /// Result type for asset signing operations.
@@ -189,6 +191,14 @@ pub fn generate_signing_key_file(
     };
     let plaintext = Zeroizing::new(serde_json::to_vec(&key_file).map_err(|_| SignError::Json)?);
     let ciphertext = seclusor_crypto::encrypt(&plaintext, recipients)?;
+    // Refuse to publish a file `load_signing_key_file` would refuse.
+    let actual = ciphertext.len() as u64;
+    if actual > MAX_SIGNING_KEY_FILE_BYTES {
+        return Err(SignError::SigningKeyFileTooLarge {
+            actual,
+            max: MAX_SIGNING_KEY_FILE_BYTES,
+        });
+    }
 
     let mut file = create_new_signing_key_file(path)?;
     file.write_all(&ciphertext)?;
@@ -1474,18 +1484,50 @@ mod tests {
         );
     }
 
+    fn hybrid_identities(count: usize) -> Vec<Identity> {
+        (0..count)
+            .map(|_| Identity::generate(seclusor_crypto::RecipientKind::Hybrid))
+            .collect()
+    }
+
     #[test]
-    fn generate_signing_key_file_refuses_too_many_recipients_without_writing() {
+    fn signing_key_file_round_trips_at_the_recipient_maximum_of_hybrid_keys() {
+        // 64 is the CLI's recipient maximum.
+        let identities = hybrid_identities(64);
+        let recipients: Vec<_> = identities.iter().map(Identity::to_public).collect();
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("signing.key.age");
-        let recipients: Vec<_> = (0..=seclusor_crypto::MAX_RECIPIENTS)
-            .map(|_| Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public())
-            .collect();
-        assert!(matches!(
-            generate_signing_key_file(&path, &recipients),
-            Err(SignError::Crypto(CryptoError::TooManyRecipients { .. }))
-        ));
-        assert!(!path.exists());
+        let generated = generate_signing_key_file(&path, &recipients).expect("generate");
+        let size = fs::metadata(&path).expect("metadata").len();
+        assert!(
+            size > 64 * 1024 && size <= MAX_SIGNING_KEY_FILE_BYTES,
+            "size {size}"
+        );
+        let secret =
+            load_signing_key_file(&path, &identities[63..]).expect("load with the last key");
+        assert_eq!(
+            signing_public_key_to_bytes(&signing_public_key(&secret)),
+            generated.public_key
+        );
+    }
+
+    #[test]
+    fn generate_signing_key_file_refuses_too_many_recipients_without_writing() {
+        for kind in [
+            seclusor_crypto::RecipientKind::Classic,
+            seclusor_crypto::RecipientKind::Hybrid,
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("signing.key.age");
+            let recipients: Vec<_> = (0..=seclusor_crypto::MAX_RECIPIENTS)
+                .map(|_| Identity::generate(kind).to_public())
+                .collect();
+            assert!(matches!(
+                generate_signing_key_file(&path, &recipients),
+                Err(SignError::Crypto(CryptoError::TooManyRecipients { .. }))
+            ));
+            assert!(!path.exists());
+        }
     }
 
     #[test]

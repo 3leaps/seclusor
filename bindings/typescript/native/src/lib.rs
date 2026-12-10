@@ -90,7 +90,7 @@ pub fn validate_secrets_json(input_json: String) -> napi::Result<()> {
 
 #[napi]
 pub fn generate_identity_json() -> napi::Result<String> {
-    let generated = generate_identity();
+    let generated = generate_identity(seclusor_keyring::RecipientKind::Classic);
     let out = TsGeneratedIdentity {
         identity: generated.identity,
         recipient: generated.recipient,

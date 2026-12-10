@@ -2609,7 +2609,11 @@ mod tests {
         let before = fs::read(&inline).expect("read before");
         // Wrong identity B.
         let wrong = dir.path().join("wrong.txt");
-        let gen = seclusor_keyring::generate_identity_file(&wrong).expect("gen wrong");
+        let gen = seclusor_keyring::generate_identity_file(
+            &wrong,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("gen wrong");
         let _ = gen;
 
         let err = handle_set(SetArgs {
@@ -3917,7 +3921,11 @@ mod tests {
         let names_before = list_sibling_names(dir.path());
 
         let id2_path = dir.path().join("id2.txt");
-        let gen2 = seclusor_keyring::generate_identity_file(&id2_path).expect("id2");
+        let gen2 = seclusor_keyring::generate_identity_file(
+            &id2_path,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("id2");
         let r2 = gen2.recipient;
 
         let err = handle_set(SetArgs {
@@ -3965,7 +3973,11 @@ mod tests {
         let id_a = dir.path().join("id-a.txt");
         let id_b = dir.path().join("id-b.txt");
         write_identity_file(&id_a, TEST_IDENTITY);
-        let gen_b = seclusor_keyring::generate_identity_file(&id_b).expect("id-b");
+        let gen_b = seclusor_keyring::generate_identity_file(
+            &id_b,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("id-b");
         write_secrets_file(&input, &fixture_secrets(), true).expect("write plain");
         handle_bundle_encrypt(BundleEncryptArgs {
             input,
@@ -4079,7 +4091,11 @@ mod tests {
         let identity_file = dir.path().join("id.txt");
         let id_b = dir.path().join("id-b.txt");
         write_identity_file(&identity_file, TEST_IDENTITY);
-        let gen_b = seclusor_keyring::generate_identity_file(&id_b).expect("id-b");
+        let gen_b = seclusor_keyring::generate_identity_file(
+            &id_b,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("id-b");
         let r_a = fixture_identity().to_public();
         let r_b: seclusor_crypto::Recipient = gen_b.recipient.parse().expect("parse r_b");
 
@@ -4423,7 +4439,8 @@ mod tests {
 
         // Wrong identity: byte-identical refusal.
         let wrong = dir.path().join("wrong.txt");
-        seclusor_keyring::generate_identity_file(&wrong).expect("wrong");
+        seclusor_keyring::generate_identity_file(&wrong, seclusor_crypto::RecipientKind::Classic)
+            .expect("wrong");
         fs::write(&dotenv, "APP_TOKEN=must-not-apply\n").expect("dotenv");
         let err = handle_import_env(ImportEnvArgs {
             file: inline.clone(),
@@ -4534,7 +4551,8 @@ mod tests {
 
         // Wrong identity refuse, byte-identical.
         let wrong = dir.path().join("wrong.txt");
-        seclusor_keyring::generate_identity_file(&wrong).expect("wrong");
+        seclusor_keyring::generate_identity_file(&wrong, seclusor_crypto::RecipientKind::Classic)
+            .expect("wrong");
         fs::write(&dotenv, "APP_API_KEY=bundle-wrong\n").expect("dotenv");
         let wrong_err = handle_import_env(ImportEnvArgs {
             file: bundle.clone(),

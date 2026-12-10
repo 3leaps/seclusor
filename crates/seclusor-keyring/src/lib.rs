@@ -56,9 +56,9 @@ pub struct RecipientDiscoveryOptions {
     pub recipient_env_var: Option<String>,
 }
 
-/// Generate a new X25519 age identity and recipient pair.
-pub fn generate_identity() -> GeneratedIdentity {
-    let identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+/// Generate a new age identity of the given kind and its recipient.
+pub fn generate_identity(kind: RecipientKind) -> GeneratedIdentity {
+    let identity = Identity::generate(kind);
     let recipient = identity.to_public();
     GeneratedIdentity {
         identity: seclusor_crypto::identity_to_string(&identity),
@@ -66,14 +66,18 @@ pub fn generate_identity() -> GeneratedIdentity {
     }
 }
 
-/// Generate a new identity and atomically create an identity file.
+/// Generate a new identity of the given kind and atomically create an
+/// identity file.
 ///
 /// File creation fails if the target already exists.
 /// On Unix, file mode is restricted to `0600`.
-pub fn generate_identity_file(path: impl AsRef<Path>) -> Result<GeneratedIdentity> {
+pub fn generate_identity_file(
+    path: impl AsRef<Path>,
+    kind: RecipientKind,
+) -> Result<GeneratedIdentity> {
     let path = path.as_ref();
     enforce_identity_file_pathguard(path)?;
-    let generated = generate_identity();
+    let generated = generate_identity(kind);
     let mut file = create_new_identity_file(path)?;
     writeln!(file, "# public key: {}", generated.recipient)?;
     writeln!(file, "{}", generated.identity)?;
@@ -81,7 +85,8 @@ pub fn generate_identity_file(path: impl AsRef<Path>) -> Result<GeneratedIdentit
     Ok(generated)
 }
 
-/// Generate a new identity and create a passphrase-protected identity file.
+/// Generate a new identity of the given kind and create a
+/// passphrase-protected identity file.
 ///
 /// The file contains a public key comment header followed by an age-encrypted
 /// block containing the secret key. Same pathguard and permission enforcement
@@ -89,10 +94,11 @@ pub fn generate_identity_file(path: impl AsRef<Path>) -> Result<GeneratedIdentit
 pub fn generate_identity_file_with_passphrase(
     path: impl AsRef<Path>,
     passphrase: &SecretString,
+    kind: RecipientKind,
 ) -> Result<GeneratedIdentity> {
     let path = path.as_ref();
     enforce_identity_file_pathguard(path)?;
-    let generated = generate_identity();
+    let generated = generate_identity(kind);
 
     let mut inner = Zeroizing::new(String::with_capacity(
         "# public key: \n\n".len() + generated.recipient.len() + generated.identity.len(),
@@ -1418,7 +1424,7 @@ mod tests {
 
     #[test]
     fn generate_identity_produces_parseable_material() {
-        let generated = generate_identity();
+        let generated = generate_identity(seclusor_crypto::RecipientKind::Classic);
         assert!(generated.identity.starts_with("AGE-SECRET-KEY-"));
         assert!(generated.recipient.starts_with("age1"));
         let identities =
@@ -1435,8 +1441,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("identity.txt");
 
-        let generated =
-            generate_identity_file(&path).expect("identity file generation should work");
+        let generated = generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic)
+            .expect("identity file generation should work");
         let contents = fs::read_to_string(&path).expect("read generated file");
 
         assert!(contents.contains("# public key: "));
@@ -1449,7 +1455,7 @@ mod tests {
         let _guard = cwd_lock().lock().expect("lock cwd");
         let path = unique_repo_relative_path("identity-pathguard-test");
 
-        let err = match generate_identity_file(&path) {
+        let err = match generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic) {
             Ok(_) => panic!("pathguard must reject repo-root path"),
             Err(err) => err,
         };
@@ -1464,7 +1470,7 @@ mod tests {
         let _guard = cwd_lock().lock().expect("lock cwd");
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("identity.txt");
-        let result = generate_identity_file(&path);
+        let result = generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic);
         assert!(result.is_ok());
         assert!(path.exists());
     }
@@ -1483,7 +1489,7 @@ mod tests {
             .to_path_buf();
         let target = repo_root.join(unique_repo_relative_path("identity-pathguard-abs-test"));
 
-        let err = match generate_identity_file(&target) {
+        let err = match generate_identity_file(&target, seclusor_crypto::RecipientKind::Classic) {
             Ok(_) => panic!("must reject in-repo target regardless of cwd"),
             Err(err) => err,
         };
@@ -1500,7 +1506,7 @@ mod tests {
         let path = dir.path().join("identity.txt");
         fs::write(&path, "already-present\n").expect("create file");
 
-        let err = match generate_identity_file(&path) {
+        let err = match generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic) {
             Ok(_) => panic!("must fail for existing file"),
             Err(err) => err,
         };
@@ -1518,7 +1524,8 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("identity.txt");
-        generate_identity_file(&path).expect("generation should work");
+        generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic)
+            .expect("generation should work");
         let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
@@ -1539,7 +1546,8 @@ mod tests {
         )
         .expect("set inheritable ACL");
         let path = dir.path().join("identity.txt");
-        generate_identity_file(&path).expect("generation should clear inherited ACL");
+        generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic)
+            .expect("generation should clear inherited ACL");
         assert!(exacl::getfacl(&path, None).expect("read ACL").is_empty());
     }
 
@@ -1637,8 +1645,12 @@ mod tests {
         let path = dir.path().join("identity-protected.txt");
         let passphrase = SecretString::from("test-passphrase-42");
 
-        let generated = generate_identity_file_with_passphrase(&path, &passphrase)
-            .expect("protected generation should work");
+        let generated = generate_identity_file_with_passphrase(
+            &path,
+            &passphrase,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("protected generation should work");
 
         // File contains armor marker
         let contents = fs::read_to_string(&path).expect("read file");
@@ -1680,7 +1692,12 @@ mod tests {
         let passphrase = SecretString::from("alpha-green-42");
         let bad = SecretString::from("beta-red-99");
 
-        generate_identity_file_with_passphrase(&path, &passphrase).expect("generate");
+        generate_identity_file_with_passphrase(
+            &path,
+            &passphrase,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate");
 
         let err = match load_identity_file_with_passphrase(&path, &bad) {
             Ok(_) => panic!("must fail with incorrect passphrase"),
@@ -1736,7 +1753,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("identity-work-factor.txt");
         let passphrase = SecretString::from("alpha-green-42");
-        generate_identity_file_with_passphrase(&path, &passphrase).expect("generate");
+        generate_identity_file_with_passphrase(
+            &path,
+            &passphrase,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate");
 
         let original = std::fs::read_to_string(&path).expect("read");
         std::fs::write(&path, with_protected_work_factor(&original, 23)).expect("write");
@@ -1768,14 +1790,19 @@ mod tests {
 
         // Plaintext identity
         let plain_path = dir.path().join("plain.txt");
-        generate_identity_file(&plain_path).expect("generate plaintext");
+        generate_identity_file(&plain_path, seclusor_crypto::RecipientKind::Classic)
+            .expect("generate plaintext");
         assert!(!is_passphrase_protected_identity(&plain_path).expect("detect plain"));
 
         // Protected identity
         let prot_path = dir.path().join("protected.txt");
         let passphrase = SecretString::from("detect-test");
-        generate_identity_file_with_passphrase(&prot_path, &passphrase)
-            .expect("generate protected");
+        generate_identity_file_with_passphrase(
+            &prot_path,
+            &passphrase,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate protected");
         assert!(is_passphrase_protected_identity(&prot_path).expect("detect protected"));
     }
 
@@ -1784,7 +1811,7 @@ mod tests {
         let _guard = cwd_lock().lock().expect("lock cwd");
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("auto-plain.txt");
-        generate_identity_file(&path).expect("generate");
+        generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic).expect("generate");
 
         // Plaintext: passphrase ignored
         let ids = load_identity_file_auto(&path, None).expect("load plain without passphrase");
@@ -1797,7 +1824,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("auto-prot-no-pp.txt");
         let passphrase = SecretString::from("auto-test");
-        generate_identity_file_with_passphrase(&path, &passphrase).expect("generate");
+        generate_identity_file_with_passphrase(
+            &path,
+            &passphrase,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate");
 
         let err = match load_identity_file_auto(&path, None) {
             Ok(_) => panic!("must fail without passphrase"),
@@ -1815,7 +1847,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("auto-prot-with-pp.txt");
         let passphrase = SecretString::from("auto-test-2");
-        generate_identity_file_with_passphrase(&path, &passphrase).expect("generate");
+        generate_identity_file_with_passphrase(
+            &path,
+            &passphrase,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate");
 
         let ids = load_identity_file_auto(&path, Some(&passphrase)).expect("load");
         assert_eq!(ids.len(), 1);
@@ -2015,7 +2052,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
 
         let plain = dir.path().join("plain.txt");
-        let gen = generate_identity_file(&plain).expect("generate plain");
+        let gen = generate_identity_file(&plain, seclusor_crypto::RecipientKind::Classic)
+            .expect("generate plain");
         assert_eq!(
             read_identity_file_public_key(&plain).expect("read plain"),
             Some(gen.recipient.clone())
@@ -2023,7 +2061,12 @@ mod tests {
 
         let protected = dir.path().join("protected.txt");
         let pp = SecretString::from("test-passphrase-for-lookup".to_owned());
-        let gen2 = generate_identity_file_with_passphrase(&protected, &pp).expect("generate pp");
+        let gen2 = generate_identity_file_with_passphrase(
+            &protected,
+            &pp,
+            seclusor_crypto::RecipientKind::Classic,
+        )
+        .expect("generate pp");
         assert_eq!(
             read_identity_file_public_key(&protected).expect("read protected"),
             Some(gen2.recipient)
@@ -2043,10 +2086,12 @@ mod tests {
         fs::create_dir_all(&identities).expect("mkdir identities");
 
         let direct = cfg.join("identity.txt");
-        let gen_direct = generate_identity_file(&direct).expect("direct identity");
+        let gen_direct = generate_identity_file(&direct, seclusor_crypto::RecipientKind::Classic)
+            .expect("direct identity");
 
         let nested = identities.join("ops.txt");
-        let gen_nested = generate_identity_file(&nested).expect("nested identity");
+        let gen_nested = generate_identity_file(&nested, seclusor_crypto::RecipientKind::Classic)
+            .expect("nested identity");
 
         assert_eq!(
             find_identity_path_by_public_key(&gen_direct.recipient).expect("find direct"),
@@ -2075,7 +2120,7 @@ mod tests {
         fs::create_dir_all(&identities).expect("mkdir");
 
         let a = cfg.join("identity.txt");
-        let gen = generate_identity_file(&a).expect("a");
+        let gen = generate_identity_file(&a, seclusor_crypto::RecipientKind::Classic).expect("a");
         // Second file with the same public key comment (duplicate metadata).
         let b = identities.join("copy.txt");
         fs::write(
@@ -2128,7 +2173,8 @@ mod tests {
         let deep = cfg.join("identities").join("nested");
         fs::create_dir_all(&deep).expect("mkdir deep");
         let buried = deep.join("hidden.txt");
-        let gen = generate_identity_file(&buried).expect("buried");
+        let gen = generate_identity_file(&buried, seclusor_crypto::RecipientKind::Classic)
+            .expect("buried");
 
         // File is under identities/nested/ — non-recursive scan must not find it.
         let err = find_identity_path_by_public_key(&gen.recipient).expect_err("must not recurse");
@@ -2145,7 +2191,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("identity.txt");
-        generate_identity_file(&path).expect("generate");
+        generate_identity_file(&path, seclusor_crypto::RecipientKind::Classic).expect("generate");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
 
         let err = match load_identity_file_auto(&path, None) {
@@ -2169,7 +2215,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("protected.txt");
         let pp = SecretString::from("test-passphrase-for-preflight".to_owned());
-        generate_identity_file_with_passphrase(&path, &pp).expect("generate protected");
+        generate_identity_file_with_passphrase(&path, &pp, seclusor_crypto::RecipientKind::Classic)
+            .expect("generate protected");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
 
         // No passphrase supplied: without preflight-first this would return
@@ -2266,7 +2313,7 @@ mod tests {
         let path = cfg.join("identity.txt");
 
         // Real identity A, but header advertises unrelated public key B.
-        let real = generate_identity();
+        let real = generate_identity(seclusor_crypto::RecipientKind::Classic);
         let decoy = Identity::generate(seclusor_crypto::RecipientKind::Classic)
             .to_public()
             .to_string();
@@ -2889,6 +2936,40 @@ mod tests {
             max_allowed: first_body + 1,
         };
         assert_eq!(protected_armor_offset(&mut reader).expect("scan"), None);
+    }
+
+    #[test]
+    fn generated_identity_files_have_the_requested_kind() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let passphrase = SecretString::from("generate-kind-pass");
+        for kind in [
+            seclusor_crypto::RecipientKind::Classic,
+            seclusor_crypto::RecipientKind::Hybrid,
+        ] {
+            let plain = dir.path().join(format!("plain-{kind:?}.txt"));
+            let generated = generate_identity_file(&plain, kind).expect("generate plain");
+            let recipient: Recipient = generated.recipient.parse().expect("recipient");
+            assert_eq!(recipient.kind(), kind);
+            let loaded = load_identity_file_auto(&plain, None).expect("load plain");
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].kind(), kind);
+            assert_eq!(loaded[0].to_public(), recipient);
+
+            let protected = dir.path().join(format!("protected-{kind:?}.txt"));
+            let generated = generate_identity_file_with_passphrase(&protected, &passphrase, kind)
+                .expect("generate protected");
+            let recipient: Recipient = generated.recipient.parse().expect("recipient");
+            assert_eq!(recipient.kind(), kind);
+            assert!(is_passphrase_protected_identity(&protected).expect("detect"));
+            let loaded =
+                load_identity_file_auto(&protected, Some(&passphrase)).expect("load protected");
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].to_public(), recipient);
+            assert_eq!(
+                read_identity_file_public_key(&protected).expect("metadata"),
+                Some(generated.recipient.clone())
+            );
+        }
     }
 
     #[test]

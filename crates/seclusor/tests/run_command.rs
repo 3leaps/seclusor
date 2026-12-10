@@ -692,8 +692,12 @@ fn write_protected_run_fixture_with_suffix(
     let dir = tempfile::tempdir().expect("tempdir");
     let identity = dir.path().join("protected-identity.txt");
     let pp = secrecy::SecretString::from(pp_value.clone());
-    let gen = seclusor_keyring::generate_identity_file_with_passphrase(&identity, &pp)
-        .expect("generate protected identity");
+    let gen = seclusor_keyring::generate_identity_file_with_passphrase(
+        &identity,
+        &pp,
+        seclusor_crypto::RecipientKind::Classic,
+    )
+    .expect("generate protected identity");
     chmod_600(&identity);
 
     let recipient: seclusor_crypto::Recipient = gen.recipient.parse().expect("recipient");
