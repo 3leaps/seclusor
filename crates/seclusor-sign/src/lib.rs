@@ -1475,6 +1475,20 @@ mod tests {
     }
 
     #[test]
+    fn generate_signing_key_file_refuses_too_many_recipients_without_writing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("signing.key.age");
+        let recipients: Vec<_> = (0..=seclusor_crypto::MAX_RECIPIENTS)
+            .map(|_| Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public())
+            .collect();
+        assert!(matches!(
+            generate_signing_key_file(&path, &recipients),
+            Err(SignError::Crypto(CryptoError::TooManyRecipients { .. }))
+        ));
+        assert!(!path.exists());
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn generate_signing_key_file_clears_inherited_acl() {
         let dir = tempfile::tempdir().expect("temp dir");
