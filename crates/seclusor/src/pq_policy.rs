@@ -117,6 +117,18 @@ pub(crate) fn classic_drift(census: StanzaCensus) -> Option<String> {
     }
 }
 
+/// Describe inline encrypted values that carry classic stanzas, or `None`
+/// when there are none.
+pub(crate) fn classic_inline_drift(classic_values: usize) -> Option<String> {
+    (classic_values > 0).then(|| {
+        format!(
+            "classic (X25519) recipient stanzas in {classic_values} encrypted {}, not \
+             post-quantum",
+            plural(classic_values, "value", "values")
+        )
+    })
+}
+
 /// Report drift for a file a read-only command checked: a note on stderr, or
 /// an error when post-quantum recipients are required.
 pub(crate) fn report_drift(subject: &str, drift: Option<String>) -> CliResult<()> {

@@ -425,7 +425,9 @@ fn a_document_write_warns_once_and_is_refused_under_require_pq() {
     assert!(validate.status.success(), "{}", stderr(&validate));
     assert_eq!(stdout(&validate).trim(), "valid");
     assert!(
-        stderr(&validate).contains("note: document has 1 classic (X25519) recipient"),
+        stderr(&validate).contains(
+            "note: document has classic (X25519) recipient stanzas in 1 encrypted value,"
+        ),
         "{}",
         stderr(&validate)
     );
@@ -531,4 +533,166 @@ fn a_bundle_document_write_is_refused_under_require_pq() {
         stderr(&out)
     );
     assert_eq!(fs::read(&doc).unwrap(), before, "document changed");
+}
+
+#[test]
+fn blob_rekey_refuses_classic_targets_before_any_identity_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
+    let (blob, _) = encrypt_blob(dir.path(), "source", &[&classic], &[], &[]);
+    let before = fs::read(&blob).unwrap();
+    let missing = dir.path().join("no-such-identity.txt");
+    let out = seclusor(
+        &[
+            "secrets",
+            "blob",
+            "rekey",
+            "--input",
+            blob.to_str().unwrap(),
+            "--identity-file",
+            missing.to_str().unwrap(),
+            "--recipient",
+            &classic,
+            "--require-pq",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing to encrypt to 1 classic (X25519) recipient"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read(&blob).unwrap(), before);
+}
+
+#[test]
+fn validate_reports_drift_from_ciphertext_without_recipients_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let (classic_id, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
+
+    // Inline document whose recipients metadata has been removed.
+    let doc = dir.path().join("secrets.json");
+    let init = seclusor(
+        &[
+            "secrets",
+            "init",
+            "--file",
+            doc.to_str().unwrap(),
+            "--codec",
+            "inline",
+            "--recipient",
+            &classic,
+        ],
+        &[],
+    );
+    assert!(init.status.success(), "{}", stderr(&init));
+    let set = seclusor(
+        &[
+            "secrets",
+            "set",
+            "--file",
+            doc.to_str().unwrap(),
+            "--key",
+            "API_KEY",
+            "--value",
+            "not-a-real-secret",
+            "--identity-file",
+            classic_id.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(set.status.success(), "{}", stderr(&set));
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&doc).unwrap()).unwrap();
+    assert!(json.as_object_mut().unwrap().remove("recipients").is_some());
+    fs::write(&doc, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+    // Bundle document.
+    let bundle = dir.path().join("secrets.age");
+    let init = seclusor(
+        &[
+            "secrets",
+            "init",
+            "--file",
+            bundle.to_str().unwrap(),
+            "--codec",
+            "bundle",
+            "--recipient",
+            &classic,
+        ],
+        &[],
+    );
+    assert!(init.status.success(), "{}", stderr(&init));
+
+    for file in [&doc, &bundle] {
+        let validate = |extra: &[&str]| {
+            let mut args = vec![
+                "secrets",
+                "validate",
+                "--file",
+                file.to_str().unwrap(),
+                "--identity-file",
+                classic_id.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            seclusor(&args, &[])
+        };
+        let out = validate(&[]);
+        assert!(out.status.success(), "{}: {}", file.display(), stderr(&out));
+        assert!(
+            stderr(&out).contains(if file == &doc {
+                "note: document has classic (X25519) recipient stanzas in 1 encrypted value,"
+            } else {
+                "note: document has 1 classic (X25519) recipient stanza,"
+            }),
+            "{}: {}",
+            file.display(),
+            stderr(&out)
+        );
+        let out = validate(&["--require-pq"]);
+        assert!(!out.status.success(), "{}", file.display());
+        assert!(stdout(&out).is_empty());
+    }
+}
+
+/// On Windows, a displaced `--write-recipients` entry left by an interrupted
+/// run is recovered at the start of `rekey-batch --apply`. A refusal under
+/// `--require-pq` comes first and leaves it untouched.
+#[cfg(windows)]
+#[test]
+fn rekey_batch_refuses_before_windows_recipient_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (classic_id, classic) = identity(dir.path(), "c.txt", RecipientKind::Classic);
+    let (blob, _) = encrypt_blob(dir.path(), "source", &[&classic], &[], &[]);
+    let write_recipients = dir.path().join("recipients.txt");
+    let displaced = dir.path().join(".seclusor-displaced-recipients.txt");
+    fs::write(&displaced, format!("{classic}\n")).unwrap();
+    let out = seclusor(
+        &[
+            "secrets",
+            "blob",
+            "rekey-batch",
+            blob.to_str().unwrap(),
+            "--apply",
+            "--identity-file",
+            classic_id.to_str().unwrap(),
+            "--recipient",
+            &classic,
+            "--write-recipients",
+            write_recipients.to_str().unwrap(),
+            "--require-pq",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing to encrypt to 1 classic (X25519) recipient"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(&displaced).unwrap(),
+        format!("{classic}\n")
+    );
+    assert!(!write_recipients.exists());
 }

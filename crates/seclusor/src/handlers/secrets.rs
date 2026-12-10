@@ -924,11 +924,15 @@ fn emit_structural_only_write_status(command: &str, source: DocumentSource) {
 pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
     let identities = resolve_identities(&args.identities, &args.passphrase, false)?;
     let resolved = read_runtime_document_file(&args.file, &identities)?;
-    let drift = resolved
-        .secrets
-        .recipients
-        .as_deref()
-        .and_then(crate::pq_policy::classic_metadata_drift);
+    // Drift from the stored ciphertext; the recipients metadata only when
+    // there is no ciphertext yet.
+    let drift = document_ciphertext_drift(&args.file)?.or_else(|| {
+        resolved
+            .secrets
+            .recipients
+            .as_deref()
+            .and_then(crate::pq_policy::classic_metadata_drift)
+    });
     // resolve_runtime_document already validates appropriately. Re-check with
     // the mode-correct policy: Full loads may be decrypted working copies
     // (plaintext values + recipients) — structure only. Structural-only keeps
@@ -953,6 +957,36 @@ pub(crate) fn handle_validate(args: ValidateArgs) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// Classic drift in a document's stored ciphertext: the bundle header, or the
+/// inline encrypted values that carry classic stanzas. `None` when there is
+/// none (including a plaintext document).
+fn document_ciphertext_drift(path: &Path) -> CliResult<Option<String>> {
+    use seclusor_core::constants::{INLINE_CIPHERTEXT_PREFIX, MAX_BUNDLE_CIPHERTEXT_BYTES};
+    let bytes = crate::io::read_file_with_limit(
+        path,
+        MAX_BUNDLE_CIPHERTEXT_BYTES.max(MAX_SECRETS_DOC_BYTES),
+    )?;
+    if seclusor_codec::is_bundle_ciphertext(&bytes) {
+        let census = seclusor_crypto::recipient_stanza_census(&bytes)?;
+        return Ok(crate::pq_policy::classic_drift(census));
+    }
+    let document = crate::io::secrets_from_bytes(&bytes)?;
+    let mut classic_values = 0usize;
+    for project in &document.projects {
+        for credential in project.credentials.values() {
+            let Some(value) = credential.value.as_deref() else {
+                continue;
+            };
+            if value.starts_with(INLINE_CIPHERTEXT_PREFIX)
+                && seclusor_crypto::inline_recipient_stanza_census(value)?.classic > 0
+            {
+                classic_values += 1;
+            }
+        }
+    }
+    Ok(crate::pq_policy::classic_inline_drift(classic_values))
 }
 
 pub(crate) fn handle_export_env(args: ExportEnvArgs) -> CliResult<()> {

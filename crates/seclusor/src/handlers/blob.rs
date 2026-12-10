@@ -2080,6 +2080,9 @@ pub(crate) fn handle_blob_rekey_with_policy(
         in_place,
     )?;
     let stanzas_before = classify_blob_ciphertext_header(&prior_snapshot.bytes)?;
+    // Targets (and the post-quantum policy) before any identity is unlocked.
+    let target_recipients = resolve_recipients(&args.recipients)?;
+    let target_strings = recipient_strings(&target_recipients);
 
     let (identities, mut identity_paths) =
         resolve_identities_with_sources(&args.identities, &args.passphrase, true)?;
@@ -2120,8 +2123,6 @@ pub(crate) fn handle_blob_rekey_with_policy(
         decrypt_blob_recording_opening_identity(&prior_snapshot.bytes, &identities)?;
     refuse_if_secrets_bundle_document(&plaintext)?;
 
-    let target_recipients = resolve_recipients(&args.recipients)?;
-    let target_strings = recipient_strings(&target_recipients);
     let prior_strings = resolve_prior_recipients(&args.prior_recipients)?;
     let delta_notice = evaluate_blob_rekey_delta_policy(
         prior_strings.as_deref(),
@@ -8561,6 +8562,24 @@ pub(crate) fn handle_blob_rekey_batch_with_policy(
     // resolving `--recipient-file` / `--prior-recipient-file` so a retry where the same
     // file is used as both input and `--write-recipients` restores `.seclusor-displaced-<leaf>`
     // before reading recipient inputs.
+    // The post-quantum policy is applied before that recovery whenever the
+    // targets can be read now; otherwise (the only target source is the file
+    // recovery restores) right after it, before anything is encrypted.
+    #[cfg(windows)]
+    if args.apply && args.write_recipients.is_some() {
+        match crate::resolve::resolve_recipient_set(&args.recipients) {
+            Ok(early) => crate::pq_policy::check_encryption_targets(&early)?,
+            // A recipient file is unreadable until recovered: check the
+            // literal --recipient values now.
+            Err(_) => {
+                if let Ok(literal) = seclusor_crypto::parse_recipients(
+                    args.recipients.recipients.iter().map(String::as_str),
+                ) {
+                    crate::pq_policy::check_encryption_targets(&literal)?;
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     if args.apply {
         if let Some(wr_path) = &args.write_recipients {

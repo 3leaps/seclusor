@@ -25,7 +25,16 @@ pub(crate) fn resolve_document_recipients(args: &RecipientArgs) -> CliResult<Vec
     Ok(recipients)
 }
 
+/// Resolve the target recipients of an encryption and apply the post-quantum
+/// recipient policy to them.
 pub(crate) fn resolve_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipient>> {
+    let recipients = resolve_recipient_set(args)?;
+    crate::pq_policy::check_encryption_targets(&recipients)?;
+    Ok(recipients)
+}
+
+/// [`resolve_recipients`] without the post-quantum recipient policy.
+pub(crate) fn resolve_recipient_set(args: &RecipientArgs) -> CliResult<Vec<Recipient>> {
     let mut recipients = Vec::new();
 
     if !args.recipients.is_empty() {
@@ -67,7 +76,6 @@ pub(crate) fn resolve_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipien
         )));
     }
     seclusor_crypto::ensure_single_recipient_kind(&recipients)?;
-    crate::pq_policy::check_encryption_targets(&recipients)?;
 
     Ok(recipients)
 }

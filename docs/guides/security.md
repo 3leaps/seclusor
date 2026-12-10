@@ -9,7 +9,7 @@ Seclusor is a security-sensitive library and tool for managing encrypted secrets
 - age headers are refused before parsing above 128 KiB, 512 lines or 72
   recipient stanzas
 - Encrypting to classic (X25519-only) recipients warns; `--require-pq` or
-  `SECLUSOR_REQUIRE_PQ=1` refuses it (see
+  `SECLUSOR_REQUIRE_PQ=1` refuses it (`AGE_PQC_REQUIRED` has no effect; see
   [post-quantum recipients](identity-and-recipients.md#post-quantum-recipients))
 - Redaction-by-default for `secrets get` (requires `--reveal`)
 - Hidden-by-default terminal input for `secrets set --value-stdin` so typed

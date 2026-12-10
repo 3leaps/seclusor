@@ -422,8 +422,8 @@ fn validate_inline_with_identity_is_full_valid_empty_stderr() {
     // The only stderr is the classic-recipient drift note.
     assert_eq!(
         String::from_utf8(output.stderr).expect("utf8 stderr"),
-        "note: document has 1 classic (X25519) recipient, not post-quantum; \
-         rekey to hybrid (age1pq1...) recipients\n"
+        "note: document has classic (X25519) recipient stanzas in 2 encrypted values, \
+         not post-quantum; rekey to hybrid (age1pq1...) recipients\n"
     );
 }
 
