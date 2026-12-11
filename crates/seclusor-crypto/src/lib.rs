@@ -409,10 +409,12 @@ pub struct StanzaCensus {
 }
 
 impl StanzaCensus {
-    /// The census a file encrypted to exactly `recipients` must have.
+    /// The census a file encrypted to exactly `recipients` must have. Like
+    /// [`encrypt`], a recipient listed more than once counts once.
     pub fn expected_for(recipients: &[Recipient]) -> Self {
         let mut census = StanzaCensus::default();
-        for recipient in recipients {
+        let mut seen = std::collections::HashSet::new();
+        for recipient in recipients.iter().filter(|r| seen.insert(*r)) {
             match recipient.kind() {
                 RecipientKind::Classic => census.classic += 1,
                 RecipientKind::Hybrid => census.hybrid += 1,
@@ -1167,9 +1169,14 @@ mod tests {
         for kind in [RecipientKind::Classic, RecipientKind::Hybrid] {
             let identity = Identity::generate(kind);
             let recipient = identity.to_public();
-            let ct =
-                encrypt(b"v", &[recipient.clone(), recipient.clone(), recipient]).expect("encrypt");
+            let repeated = [recipient.clone(), recipient.clone(), recipient];
+            let ct = encrypt(b"v", &repeated).expect("encrypt");
             assert_eq!(recipient_stanza_census(&ct).expect("census").total(), 1);
+            assert_eq!(
+                StanzaCensus::expected_for(&repeated),
+                recipient_stanza_census(&ct).expect("census"),
+                "the prediction matches what encrypt writes"
+            );
             assert_eq!(decrypt(&ct, &[identity]).expect("decrypt"), b"v");
         }
     }
