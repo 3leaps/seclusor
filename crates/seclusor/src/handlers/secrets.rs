@@ -24,8 +24,9 @@ use crate::handlers::encrypted_write::{
     apply_establishment, commit_bundle_mutation, commit_inline_ciphertext_document,
     emit_establishment_notice, emit_self_lockout_warning, emit_write_recipient_policy_notices,
     ensure_inline_metadata_targets, ensure_inline_stanza_count_matches,
-    inline_establishment_coverage_ok, load_inline_full_for_write, recipient_channels_present,
-    recipient_strings, refuse_plaintext_recipient_intent, refuse_scrypt_bundle_write,
+    inline_establishment_coverage_ok, load_inline_full_for_write, metadata_census,
+    prior_recipient_census, recipient_channels_present, recipient_strings,
+    refuse_plaintext_recipient_intent, refuse_scrypt_bundle_write,
     resolve_explicit_document_target_set, resolve_explicit_document_targets, resolve_set_material,
     resolve_write_recipient_set, resolve_write_recipients, SetMaterial, ValueChannelArgs,
 };
@@ -307,15 +308,13 @@ fn handle_set_inline_encrypted(
                 coverage_for_establish,
                 allow_recipient_mismatch,
             )?;
-            let prior_recipient_count = secrets
-                .recipients
-                .as_ref()
-                .map_or(resolved.recipients.len(), Vec::len);
+            let prior_recipient_census =
+                prior_recipient_census(secrets.recipients.as_deref(), &resolved.recipients);
 
             // Cardinality tripwire vs prior ciphertext fields (establishment
             // count-guard; meta-vs-reality when metadata present). Vacuous when
             // no prior encrypted fields (green-field first encrypt).
-            ensure_inline_stanza_count_matches(&secrets, prior_recipient_count)?;
+            ensure_inline_stanza_count_matches(&secrets, prior_recipient_census)?;
 
             let mut working = secrets;
             let project_slug = ensure_project_for_write(
@@ -367,7 +366,7 @@ fn handle_set_inline_encrypted(
                     allow_recipient_mismatch,
                 )?;
                 if let Some(meta) = working.recipients.as_ref() {
-                    ensure_inline_stanza_count_matches(&working, meta.len())?;
+                    ensure_inline_stanza_count_matches(&working, metadata_census(meta))?;
                 }
                 let _ = resolved;
             }
@@ -420,11 +419,8 @@ fn handle_set_bundle_encrypted(
         true,
         allow_recipient_mismatch,
     )?;
-    let prior_recipient_count = peek
-        .secrets
-        .recipients
-        .as_ref()
-        .map_or(resolved.recipients.len(), Vec::len);
+    let prior_recipient_census =
+        prior_recipient_census(peek.secrets.recipients.as_deref(), &resolved.recipients);
     drop(peek);
 
     commit_bundle_mutation(
@@ -432,7 +428,7 @@ fn handle_set_bundle_encrypted(
         prior_bytes,
         &identities,
         &resolved.recipients,
-        prior_recipient_count,
+        prior_recipient_census,
         |secrets| {
             if resolved.established {
                 apply_establishment(secrets, &resolved.as_strings)?;
@@ -588,18 +584,15 @@ fn handle_description_only_set(args: SetArgs, allow_recipient_mismatch: bool) ->
                 true,
                 allow_recipient_mismatch,
             )?;
-            let prior_recipient_count = peek
-                .secrets
-                .recipients
-                .as_ref()
-                .map_or(resolved.recipients.len(), Vec::len);
+            let prior_recipient_census =
+                prior_recipient_census(peek.secrets.recipients.as_deref(), &resolved.recipients);
             drop(peek);
             commit_bundle_mutation(
                 &args.file,
                 &bytes,
                 &identities,
                 &resolved.recipients,
-                prior_recipient_count,
+                prior_recipient_census,
                 |secrets| {
                     if resolved.established {
                         apply_establishment(secrets, &resolved.as_strings)?;
@@ -751,18 +744,15 @@ pub(crate) fn handle_unset_with_policy(
                 true,
                 allow_recipient_mismatch,
             )?;
-            let prior_recipient_count = peek
-                .secrets
-                .recipients
-                .as_ref()
-                .map_or(resolved.recipients.len(), Vec::len);
+            let prior_recipient_census =
+                prior_recipient_census(peek.secrets.recipients.as_deref(), &resolved.recipients);
             drop(peek);
             commit_bundle_mutation(
                 &args.file,
                 &bytes,
                 &identities,
                 &resolved.recipients,
-                prior_recipient_count,
+                prior_recipient_census,
                 |secrets| {
                     if resolved.established {
                         apply_establishment(secrets, &resolved.as_strings)?;
@@ -785,6 +775,7 @@ pub(crate) fn handle_unset_with_policy(
                 allow_recipient_mismatch,
             )?;
             unset_strict(&mut secrets, &args)?;
+            validate_strict(&secrets)?;
             write_secrets_file(&args.file, &secrets, false)?;
             println!("ok");
             Ok(())
@@ -798,6 +789,7 @@ pub(crate) fn handle_unset_with_policy(
             match secrets_from_bytes(&bytes) {
                 Ok(mut secrets) => {
                     unset_strict(&mut secrets, &args)?;
+                    validate_strict(&secrets)?;
                     write_secrets_file(&args.file, &secrets, false)?;
                     println!("ok");
                     Ok(())
@@ -819,13 +811,15 @@ pub(crate) fn handle_unset_with_policy(
     }
 }
 
+/// Remove the credential. Callers validate for their storage: plaintext JSON
+/// at rest (`validate_strict`), or a bundle interior, whose structure-only
+/// check runs in `mutate_bundle` (its values are plaintext under the envelope).
 fn unset_strict(secrets: &mut SecretsFile, args: &UnsetArgs) -> CliResult<()> {
     let _ = get_credential(secrets, args.project.as_deref(), &args.key)?;
     let removed = unset_credential(secrets, args.project.as_deref(), &args.key)?;
     if !removed {
         return Err(CliError::Message("credential was not removed".to_string()));
     }
-    validate_strict(secrets)?;
     Ok(())
 }
 
@@ -1204,12 +1198,10 @@ fn handle_import_env_inline(
         coverage_for_establish,
         allow_recipient_mismatch,
     )?;
-    let prior_recipient_count = secrets
-        .recipients
-        .as_ref()
-        .map_or(resolved.recipients.len(), Vec::len);
+    let prior_recipient_census =
+        prior_recipient_census(secrets.recipients.as_deref(), &resolved.recipients);
     // Cardinality vs prior encrypted fields (establish + meta paths).
-    ensure_inline_stanza_count_matches(&secrets, prior_recipient_count)?;
+    ensure_inline_stanza_count_matches(&secrets, prior_recipient_census)?;
 
     let mut working = secrets;
     let project_slug =
@@ -1264,11 +1256,8 @@ fn handle_import_env_bundle(
         true,
         allow_recipient_mismatch,
     )?;
-    let prior_recipient_count = peek
-        .secrets
-        .recipients
-        .as_ref()
-        .map_or(resolved.recipients.len(), Vec::len);
+    let prior_recipient_census =
+        prior_recipient_census(peek.secrets.recipients.as_deref(), &resolved.recipients);
     drop(peek);
 
     let count = imported.len();
@@ -1277,7 +1266,7 @@ fn handle_import_env_bundle(
         prior_bytes,
         &identities,
         &resolved.recipients,
-        prior_recipient_count,
+        prior_recipient_census,
         |secrets| {
             if resolved.established {
                 apply_establishment(secrets, &resolved.as_strings)?;
@@ -1944,6 +1933,29 @@ mod tests {
             .credentials
             .contains_key("CLOUDFLARE_API_TOKEN"));
         assert!(secrets.projects[0].credentials.contains_key("API_KEY"));
+    }
+
+    #[test]
+    fn handle_unset_leniently_drops_a_stale_v1_2_0_stamp() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("invalid.json");
+        write_raw_json(
+            &path,
+            r#"{"schema_version":"v1.2.0","projects":[{"project_slug":"demo","credentials":{"BAD":"bare","API_KEY":{"type":"secret","value":"sk-123"}}}]}"#,
+        );
+
+        handle_unset(UnsetArgs {
+            file: path.clone(),
+            project: Some("demo".to_string()),
+            key: "BAD".to_string(),
+            recipients: RecipientArgs::default(),
+            identities: IdentityArgs::default(),
+            passphrase: PassphraseArgs::default(),
+        })
+        .expect("lenient unset should succeed");
+
+        let secrets = read_secrets_file(&path).expect("valid after removal");
+        assert_eq!(secrets.schema_version, "v1.0.0");
     }
 
     #[test]

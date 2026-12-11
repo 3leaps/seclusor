@@ -95,7 +95,7 @@ pub(crate) fn handle_rekey_with_policy(
             if let Some(meta) = secrets.recipients.as_deref() {
                 // When rekeying *to* a new set, stanza mismatch vs old metadata is expected
                 // only if already heterogeneous — check fields against each other.
-                let expected = meta.len();
+                let expected = crate::handlers::encrypted_write::metadata_census(meta);
                 if let Err(e) = crate::handlers::encrypted_write::ensure_inline_stanza_count_matches(
                     &secrets, expected,
                 ) {

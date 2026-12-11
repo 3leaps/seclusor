@@ -432,6 +432,32 @@ mod tests {
         let interior = bundle_interior(&bundle, &identity_from_file(&pq_identity_file));
         assert_eq!(interior.schema_version, "v1.2.0");
         assert_eq!(interior.projects, plain.projects);
+
+        // Converting back to inline for the same hybrid recipient is refused, and
+        // an existing destination is left as it was.
+        let back = dir.path().join("back.json");
+        std::fs::write(&back, b"existing").expect("write destination");
+        let err = secrets(&[
+            "convert",
+            "--input",
+            path(&bundle),
+            "--output",
+            path(&back),
+            "--from",
+            "bundle",
+            "--to",
+            "inline",
+            "--recipient",
+            &hybrid,
+            "--identity-file",
+            path(&pq_identity_file),
+        ])
+        .expect_err("hybrid inline conversion exceeds the limit");
+        assert!(
+            err.to_string().contains("--from inline --to bundle"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&back).expect("read"), b"existing");
     }
 
     /// The plaintext writer re-derives the version too: a plaintext document
@@ -454,6 +480,190 @@ mod tests {
         ])
         .expect("plaintext set");
         assert_eq!(read_json(&file)["schema_version"], "v1.0.0");
+    }
+
+    fn assert_values_decrypt(
+        file: &Path,
+        identity: &seclusor_crypto::Identity,
+        expect: &[(&str, &str)],
+    ) {
+        let loaded = crate::io::read_secrets_file(file).expect("read back");
+        assert_eq!(loaded.schema_version, "v1.2.0");
+        for credential in loaded.projects[0].credentials.values() {
+            let value = credential.value.as_deref().expect("value");
+            let census = seclusor_crypto::inline_recipient_stanza_census(value).expect("census");
+            assert_eq!((census.classic, census.hybrid), (0, 1));
+        }
+        let decrypted = seclusor_codec::decrypt_inline(&loaded, std::slice::from_ref(identity))
+            .expect("decrypt");
+        let got: Vec<_> = decrypted.projects[0]
+            .credentials
+            .iter()
+            .map(|(k, c)| (k.as_str(), c.value.as_deref().expect("value")))
+            .collect();
+        assert_eq!(got, expect);
+    }
+
+    /// Every edit to a hybrid document checks prior values by stanza kind: a
+    /// second edit must not be refused, for inline and bundle documents.
+    #[test]
+    fn hybrid_documents_take_repeated_edits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (identity_file, hybrid) = hybrid_identity_file(dir.path(), "pq-identity.txt");
+        let identity = identity_from_file(&identity_file);
+        let dotenv = dir.path().join("import.env");
+        std::fs::write(&dotenv, "IMPORTED_ONE=one\nIMPORTED_TWO=two\n").expect("dotenv");
+
+        for codec in ["inline", "bundle"] {
+            let file = dir.path().join(format!("secrets-{codec}"));
+            secrets(&[
+                "init",
+                "--codec",
+                codec,
+                "--file",
+                path(&file),
+                "--project",
+                "demo",
+                "--recipient",
+                &hybrid,
+            ])
+            .expect("init to hybrid");
+            let edits: [&[&str]; 6] = [
+                &["set", "--key", "A", "--value", "a1"],
+                &["set", "--key", "B", "--value", "b1"],
+                &["set", "--key", "A", "--value", "a2"],
+                &["set", "--key", "A", "--description", "first key"],
+                &[
+                    "import-env",
+                    "--prefix",
+                    "IMPORTED_",
+                    "--dotenv-file",
+                    path(&dotenv),
+                ],
+                &["unset", "--key", "B"],
+            ];
+            for edit in edits {
+                let mut args = edit.to_vec();
+                args.extend([
+                    "--file",
+                    path(&file),
+                    "--identity-file",
+                    path(&identity_file),
+                ]);
+                secrets(&args).unwrap_or_else(|err| panic!("{codec} {edit:?}: {err}"));
+            }
+            let expect = [("A", "a2"), ("ONE", "one"), ("TWO", "two")];
+            if codec == "inline" {
+                assert_values_decrypt(&file, &identity, &expect);
+            } else {
+                let interior = bundle_interior(&file, &identity);
+                assert_eq!(interior.schema_version, "v1.2.0");
+                let got: Vec<_> = interior.projects[0]
+                    .credentials
+                    .iter()
+                    .map(|(k, c)| (k.as_str(), c.value.as_deref().expect("value")))
+                    .collect();
+                assert_eq!(got, expect);
+                assert_eq!(
+                    interior.projects[0].credentials["A"].description.as_deref(),
+                    Some("first key")
+                );
+                let census = seclusor_crypto::recipient_stanza_census(
+                    &std::fs::read(&file).expect("read bundle"),
+                )
+                .expect("census");
+                assert_eq!((census.classic, census.hybrid), (0, 1));
+            }
+        }
+    }
+
+    /// Prior ciphertext whose stanza kind differs from the recorded recipients
+    /// is refused, in both directions, though the stanza count matches.
+    #[test]
+    fn stanza_kind_mismatch_with_metadata_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (pq_identity_file, hybrid) = hybrid_identity_file(dir.path(), "pq-identity.txt");
+        let pq_identity = identity_from_file(&pq_identity_file);
+        let classic_identity_file = dir.path().join("classic-identity.txt");
+        write_identity_file(&classic_identity_file, TEST_IDENTITY);
+        let classic = fixture_identity().to_public();
+        let classic_string = fixture_recipient_string();
+
+        let cases = [
+            // (metadata, ciphertext recipient, identity file)
+            (hybrid.clone(), classic.clone(), &classic_identity_file),
+            (
+                classic_string.clone(),
+                pq_identity.to_public(),
+                &pq_identity_file,
+            ),
+        ];
+        for (n, (metadata, encrypted_to, identity_file)) in cases.into_iter().enumerate() {
+            // Inline: a value encrypted to the other kind.
+            let mut doc = seclusor_core::SecretsFile::new("demo");
+            doc.projects[0].credentials.insert(
+                "OLD".to_string(),
+                seclusor_core::Credential::with_value(
+                    "secret",
+                    &seclusor_crypto::encrypt_inline_value(
+                        b"old",
+                        std::slice::from_ref(&encrypted_to),
+                    )
+                    .expect("encrypt"),
+                ),
+            );
+            doc.establish_recipients(vec![metadata.clone()])
+                .expect("establish");
+            let inline = dir.path().join(format!("inline-{n}.json"));
+            std::fs::write(&inline, serde_json::to_vec_pretty(&doc).expect("json")).expect("write");
+            let before = std::fs::read(&inline).expect("read");
+            let err = secrets(&[
+                "set",
+                "--file",
+                path(&inline),
+                "--key",
+                "NEW",
+                "--value",
+                "v",
+                "--identity-file",
+                path(identity_file),
+            ])
+            .expect_err("kind mismatch refused");
+            assert!(err.to_string().contains("stanza count mismatch"), "{err}");
+            assert_eq!(std::fs::read(&inline).expect("read"), before);
+
+            // Bundle: interior metadata of one kind, bundle encrypted to the other.
+            let mut interior = seclusor_core::SecretsFile::new("demo");
+            interior.projects[0].credentials.insert(
+                "OLD".to_string(),
+                seclusor_core::Credential::with_value("secret", "old"),
+            );
+            interior
+                .establish_recipients(vec![metadata])
+                .expect("establish");
+            let bundle = dir.path().join(format!("bundle-{n}.age"));
+            std::fs::write(
+                &bundle,
+                seclusor_codec::encrypt_bundle(&interior, std::slice::from_ref(&encrypted_to))
+                    .expect("bundle"),
+            )
+            .expect("write");
+            let before = std::fs::read(&bundle).expect("read");
+            let err = secrets(&[
+                "set",
+                "--file",
+                path(&bundle),
+                "--key",
+                "NEW",
+                "--value",
+                "v",
+                "--identity-file",
+                path(identity_file),
+            ])
+            .expect_err("kind mismatch refused");
+            assert!(err.to_string().contains("stanza count mismatch"), "{err}");
+            assert_eq!(std::fs::read(&bundle).expect("read"), before);
+        }
     }
 
     #[test]

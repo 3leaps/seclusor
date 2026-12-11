@@ -433,7 +433,17 @@ impl std::fmt::Display for StanzaCensus {
 /// Accepts binary and ASCII-armored age files. Age v1 grease stanzas
 /// (`-> <tag>-grease ...`) are ignored by every compliant recipient and are
 /// not counted. The scan stops at the header MAC line.
+///
+/// Fails closed with [`CryptoError::InvalidCiphertext`] unless the input is
+/// an age v1 header: the `age-encryption.org/v1` version line first and a
+/// well-formed MAC line (`--- ` and 43 base64 characters) ending the header.
+/// Headers over the parsing limits are refused first, as on decrypt.
 pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
+    ensure_header_within_limits(
+        ciphertext,
+        HeaderInput::ArmoredOrBinary,
+        CryptoError::InvalidCiphertext,
+    )?;
     // Normalize armored → binary stream for a single scan path.
     let mut normalized = Vec::new();
     {
@@ -444,8 +454,15 @@ pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
     }
     // Age v1 headers list recipient stanzas as ASCII lines beginning with "-> TAG ".
     // Scan bytes (payload after --- is binary and not UTF-8).
+    const VERSION_LINE: &[u8] = b"age-encryption.org/v1";
     let mut census = StanzaCensus::default();
-    for line in normalized.split(|&b| b == b'\n') {
+    let mut lines = normalized.split(|&b| b == b'\n');
+    let first = lines.next().unwrap_or_default();
+    if first.strip_suffix(b"\r").unwrap_or(first) != VERSION_LINE {
+        return Err(CryptoError::InvalidCiphertext);
+    }
+    let mut ended_with_mac = false;
+    for line in lines {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(rest) = line.strip_prefix(b"-> ") {
             let tag = rest.split(|&b| b == b' ').next().unwrap_or(rest);
@@ -460,8 +477,16 @@ pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
         }
         // Header ends at the MAC line; stop so payload bytes cannot inflate counts.
         if line.starts_with(b"---") {
+            let mac = line.strip_prefix(b"--- ").unwrap_or_default();
+            ended_with_mac = mac.len() == 43
+                && mac
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
             break;
         }
+    }
+    if !ended_with_mac {
+        return Err(CryptoError::InvalidCiphertext);
     }
     Ok(census)
 }
@@ -1167,7 +1192,7 @@ mod tests {
             -> zz-grease c\nAAAA\n\
             -> piv-p256 d\nAAAA\n\
             -> scrypt e 18\nAAAA\n\
-            --- mac\n\
+            --- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\
             -> X25519 payload-bytes-look-like-a-stanza\n";
         let census = recipient_stanza_census(header).expect("census");
         assert_eq!(
@@ -1180,6 +1205,50 @@ mod tests {
             }
         );
         assert_eq!(census.to_string(), "classic 1, hybrid 1, scrypt 1, other 1");
+    }
+
+    #[test]
+    fn stanza_census_refuses_input_that_is_not_an_age_header() {
+        let mac = "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![b'A'; 36],
+            vec![0u8; 36],
+            // No version line.
+            format!("-> X25519 a\nAAAA\n{mac}\n").into_bytes(),
+            // Wrong version.
+            format!("age-encryption.org/v2\n-> X25519 a\nAAAA\n{mac}\n").into_bytes(),
+            // No MAC line.
+            b"age-encryption.org/v1\n-> X25519 a\nAAAA\n".to_vec(),
+            // Malformed MAC lines.
+            b"age-encryption.org/v1\n-> X25519 a\nAAAA\n--- mac\n".to_vec(),
+            b"age-encryption.org/v1\n-> X25519 a\nAAAA\n---\n".to_vec(),
+            format!("age-encryption.org/v1\n-> X25519 a\nAAAA\n{mac}A\n").into_bytes(),
+            format!(
+                "age-encryption.org/v1\n-> X25519 a\nAAAA\n{}=\n",
+                &mac[..46]
+            )
+            .into_bytes(),
+        ];
+        for case in cases {
+            assert!(
+                matches!(
+                    recipient_stanza_census(&case),
+                    Err(CryptoError::InvalidCiphertext)
+                ),
+                "accepted {:?}",
+                String::from_utf8_lossy(&case)
+            );
+        }
+        // A well-formed header with no recipient stanza is a valid, empty census;
+        // callers that need at least one recipient check `total()` themselves.
+        let empty = format!("age-encryption.org/v1\n{mac}\n");
+        assert_eq!(
+            recipient_stanza_census(empty.as_bytes())
+                .expect("empty")
+                .total(),
+            0
+        );
     }
 
     #[test]

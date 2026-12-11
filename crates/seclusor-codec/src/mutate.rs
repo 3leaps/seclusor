@@ -356,6 +356,8 @@ where
     drop(plaintext);
 
     mutate(&mut secrets)?;
+    // No inline ciphertext inside a bundle (refused on read as well).
+    crate::reject_nested_inline_in_bundle(&secrets)?;
     // The interior's schema version follows the target set (v1.2.0 for hybrid).
     secrets.restamp_schema_version(crate::any_hybrid_recipient(recipients));
     // Structure only: working copy values are plaintext inside the outer age envelope.

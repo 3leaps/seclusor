@@ -264,7 +264,7 @@ pub(crate) fn write_secrets_file(
     // Re-derive the schema version from what the document holds, as every
     // document write does (v1.2.0 for hybrid post-quantum ciphertext).
     let stamped = seclusor_codec::stamped_document(secrets)?;
-    let mut data = serde_json::to_vec_pretty(&stamped)?;
+    let mut data = serde_json::to_vec_pretty(&*stamped)?;
     if data.len() > MAX_SECRETS_DOC_BYTES {
         return Err(CliError::Core(SeclusorError::DocumentTooLarge {
             actual: data.len(),

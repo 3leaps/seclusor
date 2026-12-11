@@ -1124,7 +1124,8 @@ pub fn rekey_inline_value(
 
 /// Rekey all inline ciphertext values in a secrets document.
 ///
-/// Plaintext values and `ref` credentials are preserved as-is. The schema
+/// Plaintext values and `ref` credentials are preserved as-is. A document that
+/// records `recipients` metadata has it replaced by `new_recipients`. The schema
 /// version is re-derived: v1.2.0 when any value is now encrypted to hybrid
 /// post-quantum keys (see `SecretsFile::restamp_schema_version`).
 pub fn rekey_inline_document(
@@ -1169,6 +1170,17 @@ pub fn rekey_inline_document(
         }
     }
 
+    // Recorded `recipients` metadata names who the document is written to. Keeping
+    // the old set would let a later ordinary edit re-encrypt to recipients this
+    // rekey retired, so it is replaced by the new set (which also stamps it).
+    if out.recipients.is_some() {
+        out.establish_recipients(
+            new_recipients
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        )?;
+    }
     let hybrid_targets = new_recipients
         .iter()
         .any(|recipient| matches!(recipient.kind(), seclusor_crypto::RecipientKind::Hybrid));
@@ -1998,6 +2010,50 @@ mod tests {
         )
         .expect("rekey back to classic");
         assert_eq!(back.schema_version, "v1.0.0");
+    }
+
+    #[test]
+    fn rekey_inline_document_replaces_recorded_recipients() {
+        let classic_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let classic = classic_identity.to_public();
+        let retired = Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public();
+        let hybrid_identity = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid = hybrid_identity.to_public();
+        let mut document = fixture_rekey_document(&classic);
+        // Metadata requires every value to be encrypted.
+        document.projects[0].credentials.remove("PLAIN");
+        document
+            .establish_recipients(vec![classic.to_string(), retired.to_string()])
+            .expect("establish");
+        assert_eq!(document.schema_version, "v1.1.0");
+
+        let forward = rekey_inline_document(
+            &document,
+            std::slice::from_ref(&classic_identity),
+            std::slice::from_ref(&hybrid),
+        )
+        .expect("rekey to hybrid");
+        assert_eq!(forward.recipients, Some(vec![hybrid.to_string()]));
+        assert_eq!(forward.schema_version, "v1.2.0");
+
+        let back = rekey_inline_document(
+            &forward,
+            std::slice::from_ref(&hybrid_identity),
+            std::slice::from_ref(&classic),
+        )
+        .expect("rekey back to classic");
+        assert_eq!(back.recipients, Some(vec![classic.to_string()]));
+        assert_eq!(back.schema_version, "v1.1.0");
+
+        // A document without metadata does not gain any.
+        let bare = fixture_rekey_document(&classic);
+        let rekeyed = rekey_inline_document(
+            &bare,
+            std::slice::from_ref(&classic_identity),
+            std::slice::from_ref(&hybrid),
+        )
+        .expect("rekey bare");
+        assert!(rekeyed.recipients.is_none());
     }
 
     #[test]

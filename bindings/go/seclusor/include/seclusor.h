@@ -165,6 +165,9 @@ enum SeclusorResult seclusor_keyring_handle_status(const struct SeclusorKeyringH
 /**
  * Rekey bundle ciphertext using identities and recipients currently loaded in keyring handle.
  *
+ * When the bundle records `recipients` metadata, it is replaced by the keyring's
+ * recipients.
+ *
  * # Safety
  * `handle` must be a valid keyring handle pointer from this library.
  * `input_ciphertext_path` and `output_ciphertext_path` must be valid non-null C strings.

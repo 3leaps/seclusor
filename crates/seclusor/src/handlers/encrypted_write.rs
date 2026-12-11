@@ -10,6 +10,7 @@ use std::path::Path;
 use seclusor_codec::{encrypted_value_keys, mutate_bundle, DocumentSource};
 use seclusor_core::validate::{compare_recipient_sets, RecipientSetRelation};
 use seclusor_core::{SeclusorError, SecretsFile};
+use seclusor_crypto::StanzaCensus;
 use seclusor_crypto::{Identity, Recipient};
 use zeroize::Zeroizing;
 
@@ -268,18 +269,52 @@ pub(crate) fn inline_establishment_coverage_ok(
     before_encrypted.is_subset(&writing)
 }
 
-/// Fail closed when any **prior** encrypted field's X25519 stanza count diverges
-/// from `expected_recipients` (cardinality tripwire).
+/// Recipient stanzas, by kind, that ciphertext encrypted to the document's
+/// `recipients` metadata must carry.
+pub(crate) fn metadata_census(recipients: &[String]) -> StanzaCensus {
+    let hybrid = recipients
+        .iter()
+        .filter(|recipient| seclusor_core::validate::is_hybrid_recipient_shape(recipient))
+        .count();
+    StanzaCensus {
+        classic: recipients.len() - hybrid,
+        hybrid,
+        ..StanzaCensus::default()
+    }
+}
+
+/// The prior recipient set a write is checked against: document metadata when
+/// present, else the resolved (establishing) set.
+pub(crate) fn prior_recipient_census(
+    metadata: Option<&[String]>,
+    resolved: &[Recipient],
+) -> StanzaCensus {
+    metadata.map_or_else(|| StanzaCensus::expected_for(resolved), metadata_census)
+}
+
+fn census_matches(actual: &StanzaCensus, expected: &StanzaCensus) -> bool {
+    actual.classic == expected.classic
+        && actual.hybrid == expected.hybrid
+        && actual.scrypt == 0
+        && actual.other == 0
+}
+
+fn describe_census(census: &StanzaCensus) -> String {
+    format!("classic {}, hybrid {}", census.classic, census.hybrid)
+}
+
+/// Fail closed when any **prior** encrypted field's recipient stanzas diverge,
+/// by kind, from `expected` (cardinality and kind tripwire).
 ///
 /// Used when document `recipients` metadata is present and on **establishment**
 /// (value writes must not resize the prior set — only `rekey` may).
 /// Green-field docs with no `sec:age:v1:` values make this loop vacuous → first
-/// encrypt may establish freely.
+/// encrypt may establish freely. Any scrypt or other stanza refuses.
 ///
-/// Residual: same-count key swap is not detectable from X25519 headers.
+/// Residual: a same-count, same-kind key swap is not detectable from headers.
 pub(crate) fn ensure_inline_stanza_count_matches(
     secrets: &SecretsFile,
-    expected_recipients: usize,
+    expected: StanzaCensus,
 ) -> CliResult<()> {
     for (project, key) in encrypted_value_keys(secrets) {
         let value = secrets
@@ -293,19 +328,20 @@ pub(crate) fn ensure_inline_stanza_count_matches(
                     "internal error: missing encrypted value for {project}/{key}"
                 ))
             })?;
-        let count =
-            seclusor_crypto::count_inline_x25519_recipient_stanzas(value).map_err(|_| {
-                CliError::Message(format!(
-                    "credential {key:?} in project {project:?} has unreadable age header; \
+        let census = seclusor_crypto::inline_recipient_stanza_census(value).map_err(|_| {
+            CliError::Message(format!(
+                "credential {key:?} in project {project:?} has unreadable age header; \
                  refusing encrypting write (run rekey after repair)"
-                ))
-            })?;
-        if count != expected_recipients {
+            ))
+        })?;
+        if !census_matches(&census, &expected) {
             return Err(CliError::Message(format!(
                 "recipient stanza count mismatch for credential {key:?} in project \
-                 {project:?} (header stanzas: {count}, resolved recipients: \
-                 {expected_recipients}); refuse write — value writes cannot resize \
-                 the recipient set; run `seclusor secrets rekey` to change recipients"
+                 {project:?} (header stanzas: {}, resolved recipients: {}); refuse \
+                 write — value writes cannot resize the recipient set; run \
+                 `seclusor secrets rekey` to change recipients",
+                describe_census(&census),
+                describe_census(&expected)
             )));
         }
     }
@@ -328,22 +364,25 @@ pub(crate) fn refuse_scrypt_bundle_write(ciphertext: &[u8]) -> CliResult<()> {
     Ok(())
 }
 
-/// Fail closed when a **bundle** ciphertext stanza count diverges from the set.
+/// Fail closed when a **bundle** ciphertext's recipient stanzas diverge, by
+/// kind, from the set.
 ///
-/// On establishment this is explicit cardinality must match the prior
-/// header. Resize → rekey only. Residual: same-count key swap not detectable.
+/// On establishment the explicit set's kinds and cardinality must match the
+/// prior header. Resize → rekey only. Residual: a same-count, same-kind key
+/// swap is not detectable.
 pub(crate) fn ensure_bundle_stanza_count_matches(
     ciphertext: &[u8],
-    expected_recipients: usize,
+    expected: StanzaCensus,
 ) -> CliResult<()> {
     refuse_scrypt_bundle_write(ciphertext)?;
-    let count = seclusor_crypto::count_x25519_recipient_stanzas(ciphertext)?;
-    if count != expected_recipients {
+    let census = seclusor_crypto::recipient_stanza_census(ciphertext)?;
+    if !census_matches(&census, &expected) {
         return Err(CliError::Message(format!(
-            "recipient stanza count mismatch for bundle (header stanzas: {count}, \
-             resolved recipients: {expected_recipients}); refuse write — value \
-             writes cannot resize the recipient set; run `seclusor secrets rekey` \
-             to change recipients"
+            "recipient stanza count mismatch for bundle (header stanzas: {}, \
+             resolved recipients: {}); refuse write — value writes cannot resize \
+             the recipient set; run `seclusor secrets rekey` to change recipients",
+            describe_census(&census),
+            describe_census(&expected)
         )));
     }
     Ok(())
@@ -371,9 +410,9 @@ pub(crate) fn commit_inline_ciphertext_document(
 
 /// Decrypt→mutate→re-encrypt a bundle and commit with CAS on the original bytes.
 ///
-/// `expected_recipient_count` describes the prior document set: metadata count
-/// when present, or the establishing explicit set when metadata is absent.
-/// The prior header stanza count must match it (establishment count-guard;
+/// `expected` describes the prior document set by kind: metadata when present,
+/// or the establishing explicit set when metadata is absent.
+/// The prior header stanza census must match it (establishment count-guard;
 /// heterogeneity tripwire when metadata already present). Bundles always have
 /// prior ciphertext (≥1 stanza); there is no green-field bundle via `set`.
 pub(crate) fn commit_bundle_mutation<F>(
@@ -381,7 +420,7 @@ pub(crate) fn commit_bundle_mutation<F>(
     prior_ciphertext: &[u8],
     identities: &[Identity],
     recipients: &[Recipient],
-    expected_recipient_count: usize,
+    expected: StanzaCensus,
     mutate: F,
 ) -> CliResult<()>
 where
@@ -396,7 +435,7 @@ where
         ));
     }
 
-    ensure_bundle_stanza_count_matches(prior_ciphertext, expected_recipient_count)?;
+    ensure_bundle_stanza_count_matches(prior_ciphertext, expected)?;
 
     let result = mutate_bundle(prior_ciphertext, identities, recipients, |secrets| {
         mutate(secrets).map_err(|e| {

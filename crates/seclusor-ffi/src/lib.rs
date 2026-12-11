@@ -252,10 +252,10 @@ impl From<SeclusorError> for FfiError {
                 SeclusorResult::ValidationError,
                 format!("document exceeds maximum size {max} (actual: {actual})"),
             ),
-            SeclusorError::InlineDocumentTooLarge { actual, max, .. } => fail(
-                SeclusorResult::ValidationError,
-                format!("inline document exceeds maximum size {max} (actual: {actual})"),
-            ),
+            // The full message: sizes, recipient count and the bundle remedy.
+            err @ SeclusorError::InlineDocumentTooLarge { .. } => {
+                fail(SeclusorResult::ValidationError, err.to_string())
+            }
             SeclusorError::Json(err) => fail(SeclusorResult::JsonError, err),
             SeclusorError::Io(err) => fail(SeclusorResult::IoError, err.to_string()),
         }
@@ -630,6 +630,9 @@ pub unsafe extern "C" fn seclusor_keyring_handle_status(
 
 /// Rekey bundle ciphertext using identities and recipients currently loaded in keyring handle.
 ///
+/// When the bundle records `recipients` metadata, it is replaced by the keyring's
+/// recipients.
+///
 /// # Safety
 /// `handle` must be a valid keyring handle pointer from this library.
 /// `input_ciphertext_path` and `output_ciphertext_path` must be valid non-null C strings.
@@ -659,7 +662,18 @@ pub unsafe extern "C" fn seclusor_keyring_rekey_bundle(
             ));
         }
 
-        let secrets = decrypt_bundle_from_file(input_ciphertext_path, &keyring.identities)?;
+        let mut secrets = decrypt_bundle_from_file(input_ciphertext_path, &keyring.identities)?;
+        // Recorded `recipients` metadata names who the document is written to;
+        // replace it with the new set so a later edit cannot re-grant the old one.
+        if secrets.recipients.is_some() {
+            secrets.establish_recipients(
+                keyring
+                    .recipients
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )?;
+        }
         encrypt_bundle_to_file(&secrets, &keyring.recipients, output_ciphertext_path)?;
         Ok(())
     }) {
@@ -1501,9 +1515,15 @@ mod tests {
             .parse::<seclusor_crypto::Identity>()
             .expect("parse");
         let input = dir.path().join("in.age");
-        let ciphertext =
-            seclusor_codec::encrypt_bundle(&fixture_secrets(), &[classic_identity.to_public()])
-                .expect("classic bundle");
+        let retired = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Classic)
+            .to_public()
+            .to_string();
+        let mut secrets = fixture_secrets();
+        secrets
+            .establish_recipients(vec![classic_identity.to_public().to_string(), retired])
+            .expect("establish");
+        let ciphertext = seclusor_codec::encrypt_bundle(&secrets, &[classic_identity.to_public()])
+            .expect("classic bundle");
         fs::write(&input, ciphertext).expect("write bundle");
 
         let keyring = keyring_with_test_identity();
@@ -1524,6 +1544,11 @@ mod tests {
         assert_eq!(result, SeclusorResult::Ok, "{}", last_error_text());
         let interior = decrypt_interior(&output, &hybrid_identity);
         assert_eq!(interior.schema_version, "v1.2.0");
+        assert_eq!(
+            interior.recipients,
+            Some(vec![hybrid_identity.to_public().to_string()]),
+            "rekey replaces recorded recipients"
+        );
         // SAFETY: handle was allocated by this library and not freed yet.
         unsafe { seclusor_keyring_handle_free(keyring) };
     }
