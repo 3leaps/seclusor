@@ -21,7 +21,7 @@ use seclusor_core::{Credential, SecretsFile};
 use seclusor_crypto::{Identity, Recipient};
 use zeroize::Zeroizing;
 
-use crate::{serialize_canonical_json, CodecError, Result};
+use crate::{serialize_canonical_json, stamp_document_schema_version, CodecError, Result};
 
 /// Result of an inline-document mutation that yields ciphertext-stable JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -196,6 +196,7 @@ pub fn set_inline_value(
         }
     }
 
+    stamp_document_schema_version(&mut out)?;
     validate_strict(&out)?;
     assert_untouched_ciphertext_preserved(secrets, &out, project_slug, key)?;
     Ok(InlineMutateResult { secrets: out })
@@ -224,6 +225,7 @@ pub fn unset_inline_value(
         });
     }
 
+    stamp_document_schema_version(&mut out)?;
     validate_strict(&out)?;
     assert_untouched_ciphertext_preserved(secrets, &out, project_slug, key)?;
     Ok(InlineMutateResult { secrets: out })
@@ -257,6 +259,7 @@ pub fn set_inline_description(
             })?;
 
     credential.description = seclusor_core::validate::normalize_description(description);
+    stamp_document_schema_version(&mut out)?;
     validate_strict(&out)?;
     assert_untouched_ciphertext_preserved(secrets, &out, "", "")?;
     Ok(InlineMutateResult { secrets: out })
@@ -304,6 +307,7 @@ pub fn reencrypt_all_inline(
         }
     }
 
+    stamp_document_schema_version(&mut out)?;
     validate_strict(&out)?;
     Ok(InlineMutateResult { secrets: out })
 }
@@ -352,6 +356,8 @@ where
     drop(plaintext);
 
     mutate(&mut secrets)?;
+    // The interior's schema version follows the target set (v1.2.0 for hybrid).
+    secrets.restamp_schema_version(crate::any_hybrid_recipient(recipients));
     // Structure only: working copy values are plaintext inside the outer age envelope.
     validate_structure_strict(&secrets)?;
 
@@ -614,52 +620,79 @@ mod tests {
     }
 
     #[test]
-    fn mutations_refuse_hybrid_targets() {
-        let recipient = fixture_recipient();
+    fn mutations_restamp_for_hybrid_targets() {
+        let classic = fixture_recipient();
         let identity = fixture_identity();
-        let hybrid = Identity::generate(seclusor_crypto::RecipientKind::Hybrid).to_public();
-        let refused = |err: CodecError| {
-            let msg = err.to_string();
-            assert!(
-                matches!(err, CodecError::Core(_)) && msg.contains("hybrid post-quantum key"),
-                "{msg}"
-            );
-        };
+        let hybrid_identity = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid = hybrid_identity.to_public();
 
         // Inline document holding classic metadata and ciphertext.
-        let inline = crate::encrypt_inline(&plain_secrets(), std::slice::from_ref(&recipient))
+        let inline = crate::encrypt_inline(&plain_secrets(), std::slice::from_ref(&classic))
             .expect("classic inline");
-        refused(
-            set_inline_value(
-                &inline,
-                "demo",
-                "A_KEY",
-                "new-value",
-                std::slice::from_ref(&hybrid),
-                SetInlineValueOptions::default(),
-            )
-            .expect_err("set"),
-        );
-        refused(
-            reencrypt_all_inline(
-                &inline,
-                std::slice::from_ref(&identity),
-                &[recipient.clone(), hybrid.clone()],
-            )
-            .expect_err("reencrypt"),
-        );
+        assert_eq!(inline.schema_version, SCHEMA_VERSION_V1_1_0);
 
-        let bundle = crate::encrypt_bundle(&plain_secrets(), std::slice::from_ref(&recipient))
+        // Full rekey to hybrid: every value is hybrid, so v1.2.0.
+        let rekeyed = reencrypt_all_inline(
+            &inline,
+            std::slice::from_ref(&identity),
+            std::slice::from_ref(&hybrid),
+        )
+        .expect("reencrypt to hybrid");
+        assert_eq!(rekeyed.secrets.schema_version, "v1.2.0");
+
+        // Mixed target sets are refused by the crypto layer.
+        let err = reencrypt_all_inline(
+            &inline,
+            std::slice::from_ref(&identity),
+            &[classic.clone(), hybrid.clone()],
+        )
+        .expect_err("mixed reencrypt");
+        assert!(matches!(err, CodecError::Crypto(_)), "{err}");
+
+        // Setting one value to hybrid marks the document v1.2.0 even though
+        // metadata is still classic (the CLI keeps metadata and targets equal).
+        let set = set_inline_value(
+            &inline,
+            "demo",
+            "A_KEY",
+            "new-value",
+            std::slice::from_ref(&hybrid),
+            SetInlineValueOptions::default(),
+        )
+        .expect("set hybrid value");
+        assert_eq!(set.secrets.schema_version, "v1.2.0");
+        // ...and a description edit keeps it, as the hybrid value is still there.
+        let described =
+            set_inline_description(&set.secrets, "demo", "B_KEY", Some("note")).expect("desc");
+        assert_eq!(described.secrets.schema_version, "v1.2.0");
+        // Removing the hybrid value drops the stamp back to v1.1.0.
+        let unset = unset_inline_value(&set.secrets, "demo", "A_KEY").expect("unset");
+        assert_eq!(unset.secrets.schema_version, SCHEMA_VERSION_V1_1_0);
+
+        // Bundle mutation follows the target set.
+        let bundle = crate::encrypt_bundle(&plain_secrets(), std::slice::from_ref(&classic))
             .expect("classic bundle");
-        refused(
-            mutate_bundle(
-                &bundle,
-                std::slice::from_ref(&identity),
-                std::slice::from_ref(&hybrid),
-                |_| panic!("must refuse before decrypting"),
-            )
-            .expect_err("mutate bundle"),
-        );
+        let mutated = mutate_bundle(
+            &bundle,
+            std::slice::from_ref(&identity),
+            std::slice::from_ref(&hybrid),
+            |_| Ok(()),
+        )
+        .expect("mutate bundle to hybrid");
+        let interior =
+            crate::decrypt_bundle(&mutated.ciphertext, std::slice::from_ref(&hybrid_identity))
+                .expect("interior");
+        assert_eq!(interior.schema_version, "v1.2.0");
+        let back = mutate_bundle(
+            &mutated.ciphertext,
+            std::slice::from_ref(&hybrid_identity),
+            std::slice::from_ref(&classic),
+            |_| Ok(()),
+        )
+        .expect("mutate bundle back to classic");
+        let interior = crate::decrypt_bundle(&back.ciphertext, std::slice::from_ref(&identity))
+            .expect("interior");
+        assert_eq!(interior.schema_version, SCHEMA_VERSION);
     }
 
     #[test]

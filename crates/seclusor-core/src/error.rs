@@ -78,6 +78,23 @@ fn sanitize_segment_after_marker(message: &str, marker: &str) -> String {
     output
 }
 
+fn inline_document_too_large_message(
+    actual: usize,
+    max: usize,
+    recipients: Option<usize>,
+) -> String {
+    let per_value = match recipients {
+        Some(1) => "a header for its 1 recipient".to_string(),
+        Some(count) => format!("a header for each of its {count} recipients"),
+        None => "its own recipient header".to_string(),
+    };
+    format!(
+        "inline document would be {actual} bytes, over the maximum of {max} bytes; \
+         every encrypted value carries {per_value}. Store this document as a bundle \
+         instead (seclusor secrets convert --from inline --to bundle)"
+    )
+}
+
 /// Error type for seclusor operations.
 #[derive(Debug, Error)]
 pub enum SeclusorError {
@@ -112,6 +129,18 @@ pub enum SeclusorError {
     /// Document exceeds maximum size limit.
     #[error("document exceeds maximum size of {max} bytes (actual: {actual})")]
     DocumentTooLarge { actual: usize, max: usize },
+
+    /// An inline-encrypted document would exceed the size limit when written.
+    ///
+    /// Every inline value carries its own age header, one stanza per
+    /// recipient, so the bundle codec is the remedy. `recipients` is the
+    /// recipient count when the document records it.
+    #[error("{}", inline_document_too_large_message(*actual, *max, *recipients))]
+    InlineDocumentTooLarge {
+        actual: usize,
+        max: usize,
+        recipients: Option<usize>,
+    },
 
     /// JSON serialization/deserialization error.
     #[error("json error: {0}")]

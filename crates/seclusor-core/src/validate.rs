@@ -184,22 +184,25 @@ fn validate_schema_version(sf: &SecretsFile, errors: &mut Vec<SeclusorError>, op
         errors.push(SeclusorError::Validation(
             "schema_version must not contain leading/trailing whitespace".to_string(),
         ));
-    } else if sf.schema_version != SCHEMA_VERSION && sf.schema_version != SCHEMA_VERSION_V1_1_0 {
+    } else if !is_supported_schema_version(&sf.schema_version) {
         errors.push(SeclusorError::Validation(format!(
             "unsupported schema_version {:?}",
             sf.schema_version
         )));
     }
 
-    // recipients metadata requires schema v1.1.0 (rewrite-on-establish invariant).
-    if sf.recipients.is_some() && sf.schema_version != SCHEMA_VERSION_V1_1_0 {
-        errors.push(SeclusorError::Validation(
-            "recipients metadata requires schema_version \"v1.1.0\"".to_string(),
-        ));
+    // recipients metadata requires schema v1.1.0 or v1.2.0 (rewrite-on-establish
+    // invariant).
+    if sf.recipients.is_some() && !schema_version_allows_recipients(&sf.schema_version) {
+        errors.push(SeclusorError::Validation(format!(
+            "recipients metadata requires schema_version \"{SCHEMA_VERSION_V1_1_0}\" or \
+             \"{SCHEMA_VERSION_V1_2_0}\""
+        )));
     }
 
     if let Some(recipients) = sf.recipients.as_ref() {
-        validate_recipients_field(recipients, errors);
+        let allow_hybrid = sf.schema_version == SCHEMA_VERSION_V1_2_0;
+        validate_recipients_field(recipients, allow_hybrid, errors);
         // JSON-at-rest only: recipients ⇒ no direct plaintext credential values.
         // Decrypted bundle interiors intentionally hold plaintext values.
         if opts.recipients_plaintext_policy {
@@ -237,9 +240,15 @@ fn validate_recipients_no_plaintext_values(sf: &SecretsFile, errors: &mut Vec<Se
 
 /// Structural validation for the optional top-level `recipients` array.
 ///
-/// Enforces sorted, unique, bounded, and pattern-matching age public keys.
-/// Cryptographic parseability is enforced at encrypt time by seclusor-crypto.
-fn validate_recipients_field(recipients: &[String], errors: &mut Vec<SeclusorError>) {
+/// Enforces sorted, unique, bounded, and pattern-matching age public keys of a
+/// single kind. Hybrid keys are allowed only when `allow_hybrid` (schema
+/// v1.2.0). Cryptographic parseability is enforced at encrypt time by
+/// seclusor-crypto.
+fn validate_recipients_field(
+    recipients: &[String],
+    allow_hybrid: bool,
+    errors: &mut Vec<SeclusorError>,
+) {
     if recipients.len() > MAX_RECIPIENTS {
         errors.push(SeclusorError::Validation(format!(
             "too many recipients ({}), maximum is {}",
@@ -274,10 +283,10 @@ fn validate_recipients_field(recipients: &[String], errors: &mut Vec<SeclusorErr
             errors.push(SeclusorError::Validation(format!(
                 "recipients[{index}] is not a valid age recipient public key"
             )));
-        } else if is_hybrid_recipient_shape(recipient) {
+        } else if is_hybrid_recipient_shape(recipient) && !allow_hybrid {
             errors.push(SeclusorError::Validation(format!(
                 "recipients[{index}] is a hybrid post-quantum key; recipients metadata \
-                 with hybrid keys requires schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
+                 with hybrid keys requires schema_version \"{SCHEMA_VERSION_V1_2_0}\""
             )));
         }
         if !seen.insert(recipient.as_str()) {
@@ -296,36 +305,43 @@ fn validate_recipients_field(recipients: &[String], errors: &mut Vec<SeclusorErr
         }
         prev = Some(recipient.as_str());
     }
+    if let Err(err) = ensure_single_recipient_kind(recipients) {
+        errors.push(err);
+    }
 }
-
-/// Schema version that document recipients metadata with hybrid keys requires.
-///
-/// No supported schema version allows them yet, so documents with hybrid
-/// recipients are refused on read and write.
-const HYBRID_RECIPIENTS_SCHEMA_VERSION: &str = "v1.2.0";
 
 /// Whether a recipient string has the hybrid post-quantum prefix (`age1pq1`).
 pub fn is_hybrid_recipient_shape(recipient: &str) -> bool {
     recipient.starts_with("age1pq1")
 }
 
-/// Refuse a secrets-document encryption target set that holds a hybrid key.
-///
-/// Applies to every document encryption (bundle and inline values), whether or
-/// not the document records `recipients` metadata. `index` in the error is the
-/// position in `recipients`.
-pub fn ensure_document_target_recipients<I, S>(recipients: I) -> crate::error::Result<()>
+/// Whether any recipient string has the hybrid post-quantum prefix.
+pub fn any_hybrid_recipient_shape<I, S>(recipients: I) -> bool
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    for (index, recipient) in recipients.into_iter().enumerate() {
-        if is_hybrid_recipient_shape(recipient.as_ref()) {
-            return Err(SeclusorError::Validation(format!(
-                "target recipient {index} is a hybrid post-quantum key; secrets documents \
-                 encrypted to hybrid keys require schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
-            )));
-        }
+    recipients
+        .into_iter()
+        .any(|recipient| is_hybrid_recipient_shape(recipient.as_ref()))
+}
+
+/// Refuse a recipient list that mixes classic and hybrid keys.
+///
+/// A document's recipients are all one kind: age cannot encrypt to a mixed set
+/// without losing post-quantum protection, so mixed metadata cannot describe
+/// any ciphertext seclusor writes.
+fn ensure_single_recipient_kind(recipients: &[String]) -> crate::error::Result<()> {
+    let hybrid = recipients
+        .iter()
+        .filter(|recipient| is_hybrid_recipient_shape(recipient))
+        .count();
+    if hybrid > 0 && hybrid < recipients.len() {
+        return Err(SeclusorError::Validation(format!(
+            "recipients mix {} classic and {hybrid} hybrid post-quantum keys; a \
+             document's recipients must all be one kind",
+            recipients.len() - hybrid
+        )));
     }
     Ok(())
 }
@@ -348,7 +364,8 @@ pub fn is_valid_age_recipient_shape(recipient: &str) -> bool {
 
 /// Normalize a recipient list for document metadata: trim, shape-check, sort, dedupe.
 ///
-/// Returns a non-empty, sorted, unique list or a validation error.
+/// Returns a non-empty, sorted, unique list of a single key kind, or a
+/// validation error.
 pub fn normalize_recipients(recipients: Vec<String>) -> crate::error::Result<Vec<String>> {
     if recipients.is_empty() {
         return Err(SeclusorError::Validation(
@@ -383,12 +400,6 @@ pub fn normalize_recipients(recipients: Vec<String>) -> crate::error::Result<Vec
                 "recipients[{index}] is not a valid age recipient public key"
             )));
         }
-        if is_hybrid_recipient_shape(trimmed) {
-            return Err(SeclusorError::Validation(format!(
-                "recipients[{index}] is a hybrid post-quantum key; recipients metadata \
-                 with hybrid keys requires schema_version \"{HYBRID_RECIPIENTS_SCHEMA_VERSION}\""
-            )));
-        }
         normalized.push(trimmed.to_string());
     }
 
@@ -406,6 +417,7 @@ pub fn normalize_recipients(recipients: Vec<String>) -> crate::error::Result<Vec
             MAX_RECIPIENTS
         )));
     }
+    ensure_single_recipient_kind(&normalized)?;
     Ok(normalized)
 }
 
@@ -720,44 +732,85 @@ mod tests {
             .any(|e| e.to_string().contains("not a valid age recipient")));
     }
 
+    fn hybrid_key() -> String {
+        format!("age1pq1{}", "q".repeat(1952))
+    }
+
+    const CLASSIC_KEY: &str = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+
     #[test]
     fn hybrid_recipients_require_schema_v1_2_0() {
-        let hybrid = format!("age1pq1{}", "q".repeat(1952));
         let mut sf = valid_file();
-        sf.schema_version = "v1.1.0".to_string();
         sf.projects[0].credentials.clear();
-        sf.recipients = Some(vec![hybrid.clone()]);
+        sf.recipients = Some(vec![hybrid_key()]);
+
+        sf.schema_version = "v1.1.0".to_string();
         let errors = validate(&sf);
         assert!(
-            errors
-                .iter()
-                .any(|e| e.to_string().contains("hybrid post-quantum key")
-                    && e.to_string().contains("\"v1.2.0\"")),
+            errors.iter().any(|e| e
+                .to_string()
+                .contains("recipients[0] is a hybrid post-quantum key")
+                && e.to_string().contains("\"v1.2.0\"")),
             "expected hybrid schema error, got {errors:?}"
         );
 
-        let err = normalize_recipients(vec![
-            "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
-            hybrid,
-        ])
-        .expect_err("hybrid refused");
+        sf.schema_version = "v1.2.0".to_string();
+        assert!(validate(&sf).is_empty(), "{:?}", validate(&sf));
+
+        sf.schema_version = "v1.0.0".to_string();
+        let errors = validate(&sf);
         assert!(
-            err.to_string().contains("recipients[1] is a hybrid"),
-            "{err}"
+            errors.iter().any(|e| e
+                .to_string()
+                .contains("recipients metadata requires schema_version")),
+            "{errors:?}"
         );
     }
 
     #[test]
-    fn document_targets_refuse_hybrid_keys() {
-        let classic = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
-        let hybrid = format!("age1pq1{}", "q".repeat(1952));
-        ensure_document_target_recipients([classic]).expect("classic targets");
-        ensure_document_target_recipients(Vec::<String>::new()).expect("empty set");
-        let err = ensure_document_target_recipients([classic, hybrid.as_str()])
-            .expect_err("hybrid target refused");
-        let msg = err.to_string();
-        assert!(msg.contains("target recipient 1 is a hybrid"), "{msg}");
-        assert!(msg.contains("\"v1.2.0\""), "{msg}");
+    fn schema_v1_2_0_accepts_classic_metadata_and_no_metadata() {
+        let mut sf = valid_file();
+        sf.schema_version = "v1.2.0".to_string();
+        assert!(validate(&sf).is_empty(), "{:?}", validate(&sf));
+
+        sf.projects[0].credentials.clear();
+        sf.recipients = Some(vec![CLASSIC_KEY.to_string()]);
+        assert!(validate(&sf).is_empty(), "{:?}", validate(&sf));
+    }
+
+    #[test]
+    fn mixed_kind_recipients_are_refused() {
+        let mixed = vec![CLASSIC_KEY.to_string(), hybrid_key()];
+
+        let err = normalize_recipients(mixed.clone()).expect_err("mixed refused");
+        assert!(
+            err.to_string()
+                .contains("mix 1 classic and 1 hybrid post-quantum keys"),
+            "{err}"
+        );
+        assert!(normalize_recipients(vec![hybrid_key()]).is_ok());
+
+        let mut sf = valid_file();
+        sf.schema_version = "v1.2.0".to_string();
+        sf.projects[0].credentials.clear();
+        sf.recipients = Some(mixed);
+        let errors = validate(&sf);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.to_string().contains("must all be one kind")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn any_hybrid_recipient_shape_detects_the_prefix() {
+        assert!(!any_hybrid_recipient_shape([CLASSIC_KEY]));
+        assert!(!any_hybrid_recipient_shape(Vec::<String>::new()));
+        assert!(any_hybrid_recipient_shape([
+            CLASSIC_KEY.to_string(),
+            hybrid_key()
+        ]));
     }
 
     #[test]
@@ -939,6 +992,41 @@ mod tests {
             schema["$defs"]["credential"]["properties"]["description"]["pattern"],
             "^[^\\u0000-\\u001F\\u007F\\u00A0]*$"
         );
+    }
+
+    #[test]
+    fn schema_v1_2_0_is_v1_1_0_plus_hybrid_recipients() {
+        let v11: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/seclusor/v1.1.0/secrets.schema.json"
+        ))
+        .expect("v1.1.0 schema");
+        let v12: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/seclusor/v1.2.0/secrets.schema.json"
+        ))
+        .expect("v1.2.0 schema");
+
+        let recipients = &v12["properties"]["recipients"];
+        assert_eq!(recipients["maxItems"], MAX_RECIPIENTS);
+        assert_eq!(recipients["items"]["maxLength"], MAX_RECIPIENT_LEN);
+        assert_eq!(recipients["items"]["pattern"], AGE_RECIPIENT_PATTERN);
+        assert_eq!(
+            v12["properties"]["schema_version"]["enum"],
+            serde_json::json!([SCHEMA_VERSION_V1_2_0])
+        );
+
+        // Apart from the version, the recipient item length and the one-kind
+        // rule, v1.2.0 is v1.1.0.
+        let mut expected = v11.clone();
+        expected["$id"] = "seclusor/v1.2.0/secrets".into();
+        expected["properties"]["schema_version"]["enum"] = serde_json::json!(["v1.2.0"]);
+        let rec = &mut expected["properties"]["recipients"];
+        rec["description"] = recipients["description"].clone();
+        rec["items"]["maxLength"] = MAX_RECIPIENT_LEN.into();
+        rec["oneOf"] = serde_json::json!([
+            {"items": {"pattern": "^age1pq1"}},
+            {"items": {"not": {"pattern": "^age1pq1"}}}
+        ]);
+        assert_eq!(v12, expected);
     }
 
     #[test]

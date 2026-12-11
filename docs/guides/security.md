@@ -45,9 +45,10 @@ refuses and directs you to `secrets rekey`. After rekey, name durable recipient
 sources explicitly with `--write-recipients PATH` so a later write does not
 restore a retired recipient from a stale list.
 
-Documents that establish top-level `recipients` metadata use schema v1.1.0.
+Documents that establish top-level `recipients` metadata use schema v1.1.0,
+or v1.2.0 when they hold hybrid post-quantum keys (in metadata or ciphertext).
 Older strict readers fail closed on those documents; documents without
-`recipients` remain compatible with older binaries.
+`recipients` or hybrid keys remain compatible with older binaries.
 
 See `docs/guides/key-management.md` for the full rekeying workflow and
 [App Note 04](../appnotes/04-encrypted-write-operations.md) for write-path

@@ -13,18 +13,6 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::cli::{IdentityArgs, PassphraseArgs, RecipientArgs};
 use crate::error::{CliError, CliResult};
 
-/// Resolve the target recipients of a secrets-document encryption.
-///
-/// Same sources as [`resolve_recipients`] (read once), then the document rule:
-/// secrets documents refuse hybrid keys. Call it before unlocking any identity.
-pub(crate) fn resolve_document_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipient>> {
-    let recipients = resolve_recipients(args)?;
-    seclusor_core::validate::ensure_document_target_recipients(
-        recipients.iter().map(ToString::to_string),
-    )?;
-    Ok(recipients)
-}
-
 /// Resolve the target recipients of an encryption and apply the post-quantum
 /// recipient policy to them.
 pub(crate) fn resolve_recipients(args: &RecipientArgs) -> CliResult<Vec<Recipient>> {

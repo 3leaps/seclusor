@@ -252,6 +252,10 @@ impl From<SeclusorError> for FfiError {
                 SeclusorResult::ValidationError,
                 format!("document exceeds maximum size {max} (actual: {actual})"),
             ),
+            SeclusorError::InlineDocumentTooLarge { actual, max, .. } => fail(
+                SeclusorResult::ValidationError,
+                format!("inline document exceeds maximum size {max} (actual: {actual})"),
+            ),
             SeclusorError::Json(err) => fail(SeclusorResult::JsonError, err),
             SeclusorError::Io(err) => fail(SeclusorResult::IoError, err.to_string()),
         }
@@ -655,10 +659,6 @@ pub unsafe extern "C" fn seclusor_keyring_rekey_bundle(
             ));
         }
 
-        // Refuse unsupported document targets before decrypting anything.
-        seclusor_core::validate::ensure_document_target_recipients(
-            keyring.recipients.iter().map(ToString::to_string),
-        )?;
         let secrets = decrypt_bundle_from_file(input_ciphertext_path, &keyring.identities)?;
         encrypt_bundle_to_file(&secrets, &keyring.recipients, output_ciphertext_path)?;
         Ok(())
@@ -1457,8 +1457,18 @@ mod tests {
         assert!(err_text.contains("document exceeds maximum size"));
     }
 
+    fn decrypt_interior(
+        path: &std::path::Path,
+        identity: &seclusor_crypto::Identity,
+    ) -> SecretsFile {
+        let ciphertext = fs::read(path).expect("read bundle");
+        let plaintext =
+            seclusor_crypto::decrypt(&ciphertext, std::slice::from_ref(identity)).expect("decrypt");
+        serde_json::from_slice(&plaintext).expect("interior json")
+    }
+
     #[test]
-    fn bundle_encrypt_refuses_hybrid_recipients() {
+    fn bundle_encrypt_to_hybrid_recipient_stamps_v1_2_0() {
         let dir = tempfile::tempdir().expect("temp dir");
         let input = dir.path().join("secrets.json");
         let output = dir.path().join("secrets.age");
@@ -1466,9 +1476,9 @@ mod tests {
         assert!(document.recipients.is_none());
         fs::write(&input, serde_json::to_vec(&document).expect("json")).expect("write input");
 
-        let hybrid = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid)
-            .to_public()
-            .to_string();
+        let hybrid_identity =
+            seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid = hybrid_identity.to_public().to_string();
         let input_c = cstring(input.to_str().expect("utf8 path"));
         let output_c = cstring(output.to_str().expect("utf8 path"));
         let recipients_json = cstring(&format!("[\"{hybrid}\"]"));
@@ -1478,34 +1488,42 @@ mod tests {
             output_c.as_ptr(),
             recipients_json.as_ptr(),
         );
-        assert_eq!(result, SeclusorResult::ValidationError);
-        assert!(last_error_text().contains("hybrid post-quantum key"));
-        assert!(!output.exists());
+        assert_eq!(result, SeclusorResult::Ok, "{}", last_error_text());
+        let interior = decrypt_interior(&output, &hybrid_identity);
+        assert_eq!(interior.schema_version, "v1.2.0");
+        assert!(interior.recipients.is_none());
     }
 
     #[test]
-    fn keyring_rekey_refuses_hybrid_recipients_before_decrypting() {
+    fn keyring_rekey_to_hybrid_recipient_stamps_v1_2_0() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let classic_identity = TEST_IDENTITY
+            .parse::<seclusor_crypto::Identity>()
+            .expect("parse");
+        let input = dir.path().join("in.age");
+        let ciphertext =
+            seclusor_codec::encrypt_bundle(&fixture_secrets(), &[classic_identity.to_public()])
+                .expect("classic bundle");
+        fs::write(&input, ciphertext).expect("write bundle");
+
         let keyring = keyring_with_test_identity();
-        let hybrid = seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid)
-            .to_public()
-            .to_string();
-        let hybrid_c = cstring(&hybrid);
+        let hybrid_identity =
+            seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid_c = cstring(&hybrid_identity.to_public().to_string());
         // SAFETY: pointers valid.
         assert_eq!(
             unsafe { seclusor_keyring_handle_add_recipient(keyring, hybrid_c.as_ptr()) },
             SeclusorResult::Ok
         );
-        // The input does not exist: decrypting first would report an I/O error.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let input_c = cstring(dir.path().join("missing.age").to_str().expect("utf8"));
+        let input_c = cstring(input.to_str().expect("utf8"));
         let output = dir.path().join("out.age");
         let output_c = cstring(output.to_str().expect("utf8"));
         // SAFETY: pointers valid.
         let result =
             unsafe { seclusor_keyring_rekey_bundle(keyring, input_c.as_ptr(), output_c.as_ptr()) };
-        assert_eq!(result, SeclusorResult::ValidationError);
-        assert!(last_error_text().contains("hybrid post-quantum key"));
-        assert!(!output.exists());
+        assert_eq!(result, SeclusorResult::Ok, "{}", last_error_text());
+        let interior = decrypt_interior(&output, &hybrid_identity);
+        assert_eq!(interior.schema_version, "v1.2.0");
         // SAFETY: handle was allocated by this library and not freed yet.
         unsafe { seclusor_keyring_handle_free(keyring) };
     }

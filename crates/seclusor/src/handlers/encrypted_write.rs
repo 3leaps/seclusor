@@ -7,11 +7,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use seclusor_codec::{
-    encrypted_value_keys, ensure_no_plaintext_credential_values, mutate_bundle, DocumentSource,
-};
-use seclusor_core::constants::MAX_SECRETS_DOC_BYTES;
-use seclusor_core::validate::{compare_recipient_sets, validate_strict, RecipientSetRelation};
+use seclusor_codec::{encrypted_value_keys, mutate_bundle, DocumentSource};
+use seclusor_core::validate::{compare_recipient_sets, RecipientSetRelation};
 use seclusor_core::{SeclusorError, SecretsFile};
 use seclusor_crypto::{Identity, Recipient};
 use zeroize::Zeroizing;
@@ -20,7 +17,7 @@ use crate::atomic_write::{atomic_write_ciphertext, AtomicWriteOptions};
 use crate::cli::RecipientArgs;
 use crate::error::{CliError, CliResult};
 use crate::io::refuse_encrypted_write;
-use crate::resolve::resolve_document_recipients;
+use crate::resolve::resolve_recipients;
 
 /// Canonical recipient set for an encrypting write.
 #[derive(Debug, Clone)]
@@ -35,8 +32,8 @@ pub(crate) struct ResolvedWriteRecipients {
     pub relation: RecipientSetRelation,
 }
 
-/// Explicit document targets, resolved once and checked against the document
-/// rule; `None` when no explicit recipient channel is given.
+/// Explicit document targets, resolved once with the post-quantum recipient
+/// policy applied; `None` when no explicit recipient channel is given.
 ///
 /// Encrypting-write handlers call this before unlocking any identity and pass
 /// the result to [`resolve_write_recipients`].
@@ -44,46 +41,42 @@ pub(crate) fn resolve_explicit_document_targets(
     args: &RecipientArgs,
 ) -> CliResult<Option<Vec<Recipient>>> {
     if recipient_channels_present(args) {
-        Ok(Some(resolve_document_recipients(args)?))
+        Ok(Some(resolve_recipients(args)?))
     } else {
         Ok(None)
     }
 }
 
 /// [`resolve_explicit_document_targets`] for a write that encrypts nothing
-/// (a reference edit): the document rule without the post-quantum policy.
+/// (a reference edit): the same set without the post-quantum policy.
 pub(crate) fn resolve_explicit_document_target_set(
     args: &RecipientArgs,
 ) -> CliResult<Option<Vec<Recipient>>> {
     if !recipient_channels_present(args) {
         return Ok(None);
     }
-    let recipients = crate::resolve::resolve_recipient_set(args)?;
-    seclusor_core::validate::ensure_document_target_recipients(
-        recipients.iter().map(ToString::to_string),
-    )?;
-    Ok(Some(recipients))
+    Ok(Some(crate::resolve::resolve_recipient_set(args)?))
 }
 
-/// Check the `recipients` metadata of an inline document against the document
-/// rule from its raw JSON, before any identity is unlocked or value decrypted.
+/// Apply the post-quantum recipient policy to the `recipients` metadata of an
+/// inline document from its raw JSON, before any identity is unlocked or value
+/// decrypted, when the write `encrypts` values to that set.
 ///
-/// Unparseable input is left to the document loader, which reports it. When
-/// the write `encrypts` values, the post-quantum policy applies to them too.
+/// Unparseable input is left to the document loader, which reports it.
 pub(crate) fn ensure_inline_metadata_targets(prior_bytes: &[u8], encrypts: bool) -> CliResult<()> {
     #[derive(serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
         recipients: Option<Vec<String>>,
     }
+    if !encrypts {
+        return Ok(());
+    }
     if let Ok(Metadata {
         recipients: Some(recipients),
     }) = serde_json::from_slice::<Metadata>(prior_bytes)
     {
-        seclusor_core::validate::ensure_document_target_recipients(&recipients)?;
-        if encrypts {
-            crate::pq_policy::check_encryption_target_strings(&recipients)?;
-        }
+        crate::pq_policy::check_encryption_target_strings(&recipients)?;
     }
     Ok(())
 }
@@ -363,19 +356,7 @@ pub(crate) fn commit_inline_ciphertext_document(
     prior_bytes: &[u8],
     secrets: &SecretsFile,
 ) -> CliResult<()> {
-    validate_strict(secrets)?;
-    ensure_no_plaintext_credential_values(secrets)?;
-
-    let mut out = serde_json::to_vec_pretty(secrets)?;
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    if out.len() > MAX_SECRETS_DOC_BYTES {
-        return Err(CliError::Core(SeclusorError::DocumentTooLarge {
-            actual: out.len(),
-            max: MAX_SECRETS_DOC_BYTES,
-        }));
-    }
+    let out = seclusor_codec::serialize_inline_document(secrets)?;
 
     atomic_write_ciphertext(
         path,

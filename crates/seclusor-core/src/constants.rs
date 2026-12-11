@@ -4,6 +4,24 @@ pub const SCHEMA_VERSION: &str = "v1.0.0";
 /// Schema version that may carry optional top-level `recipients` metadata.
 pub const SCHEMA_VERSION_V1_1_0: &str = "v1.1.0";
 
+/// Schema version of a document that holds hybrid post-quantum keys, in its
+/// `recipients` metadata or as the recipients of its ciphertext.
+pub const SCHEMA_VERSION_V1_2_0: &str = "v1.2.0";
+
+/// Every schema version this release reads and writes.
+pub const SUPPORTED_SCHEMA_VERSIONS: [&str; 3] =
+    [SCHEMA_VERSION, SCHEMA_VERSION_V1_1_0, SCHEMA_VERSION_V1_2_0];
+
+/// Whether `version` is a schema version this release supports.
+pub fn is_supported_schema_version(version: &str) -> bool {
+    SUPPORTED_SCHEMA_VERSIONS.contains(&version)
+}
+
+/// Whether a document of schema `version` may carry `recipients` metadata.
+pub fn schema_version_allows_recipients(version: &str) -> bool {
+    version == SCHEMA_VERSION_V1_1_0 || version == SCHEMA_VERSION_V1_2_0
+}
+
 /// Maximum number of document-level age recipients.
 pub const MAX_RECIPIENTS: usize = 64;
 

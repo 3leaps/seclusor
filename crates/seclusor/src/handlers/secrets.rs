@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use seclusor_codec::{
-    ensure_no_plaintext_credential_values, set_inline_description, set_inline_value,
-    unset_inline_value, DescriptionAction, DocumentSource, LoadMode, SetInlineValueOptions,
+    set_inline_description, set_inline_value, unset_inline_value, DescriptionAction,
+    DocumentSource, LoadMode, SetInlineValueOptions,
 };
 use seclusor_core::constants::MAX_SECRETS_DOC_BYTES;
 use seclusor_core::crud::{
@@ -35,7 +35,7 @@ use crate::io::{
     WriteTargetProbe,
 };
 use crate::lenient::{handle_unset_lenient_bytes, should_use_lenient_unset};
-use crate::resolve::{resolve_document_recipients, resolve_identities};
+use crate::resolve::{resolve_identities, resolve_recipients};
 use crate::REDACTED_OUTPUT;
 
 pub(crate) fn handle_init(args: InitArgs) -> CliResult<()> {
@@ -114,7 +114,7 @@ fn handle_init_bundle(args: InitArgs) -> CliResult<()> {
         ));
     }
 
-    let recipients = resolve_document_recipients(&args.recipients)?;
+    let recipients = resolve_recipients(&args.recipients)?;
     let as_strings = recipient_strings(&recipients);
 
     let mut secrets = SecretsFile::new(&args.project);
@@ -162,26 +162,14 @@ fn handle_init_inline(args: InitArgs) -> CliResult<()> {
         ));
     }
 
-    let recipients = resolve_document_recipients(&args.recipients)?;
+    let recipients = resolve_recipients(&args.recipients)?;
     let as_strings = recipient_strings(&recipients);
 
     let mut secrets = SecretsFile::new(&args.project);
     secrets.env_prefix = args.env_prefix;
     secrets.description = normalize_description(args.description.as_deref());
     apply_establishment(&mut secrets, &as_strings)?;
-    validate_strict(&secrets)?;
-    ensure_no_plaintext_credential_values(&secrets)?;
-
-    let mut out = serde_json::to_vec_pretty(&secrets)?;
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    if out.len() > MAX_SECRETS_DOC_BYTES {
-        return Err(CliError::Core(SeclusorError::DocumentTooLarge {
-            actual: out.len(),
-            max: MAX_SECRETS_DOC_BYTES,
-        }));
-    }
+    let out = seclusor_codec::serialize_inline_document(&secrets)?;
 
     atomic_write_ciphertext(
         &args.file,
@@ -887,22 +875,10 @@ where
     }
 
     let mutated = mutate(&resolved.secrets)?;
-    validate_strict(&mutated)?;
     // Ciphertext-only writer contract: no direct plaintext values may enter an
-    // orphanable temp. Refs and sec:age:v1: values are allowed.
-    ensure_no_plaintext_credential_values(&mutated)?;
-
-    let mut out = serde_json::to_vec_pretty(&mutated)?;
-    // Match create_new secrets pretty-print convention (git-friendly trailing newline).
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    if out.len() > MAX_SECRETS_DOC_BYTES {
-        return Err(CliError::Core(SeclusorError::DocumentTooLarge {
-            actual: out.len(),
-            max: MAX_SECRETS_DOC_BYTES,
-        }));
-    }
+    // orphanable temp (the serializer refuses them). Refs and sec:age:v1:
+    // values are allowed.
+    let out = seclusor_codec::serialize_inline_document(&mutated)?;
 
     atomic_write_ciphertext(
         path,
@@ -1388,6 +1364,8 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    use seclusor_codec::ensure_no_plaintext_credential_values;
 
     use seclusor_core::SeclusorError;
     use seclusor_crypto::Identity;
@@ -3827,9 +3805,18 @@ mod tests {
         .expect_err("must refuse oversized pretty output");
 
         assert!(
-            matches!(err, CliError::Core(SeclusorError::DocumentTooLarge { .. })),
+            matches!(
+                err,
+                CliError::Codec(seclusor_codec::CodecError::Core(
+                    SeclusorError::InlineDocumentTooLarge {
+                        recipients: Some(1),
+                        ..
+                    }
+                ))
+            ),
             "got {err:?}"
         );
+        assert!(err.to_string().contains("--to bundle"), "{err}");
         assert_bytes_unchanged(&path, &before);
         assert_eq!(
             list_sibling_names(dir.path()),
