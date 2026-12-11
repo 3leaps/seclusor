@@ -1125,7 +1125,8 @@ pub fn rekey_inline_value(
 /// Rekey all inline ciphertext values in a secrets document.
 ///
 /// Plaintext values and `ref` credentials are preserved as-is. A document that
-/// records `recipients` metadata has it replaced by `new_recipients`. The schema
+/// records `recipients` metadata has it replaced by `new_recipients`; a key listed
+/// more than once is encrypted to and recorded once. The schema
 /// version is re-derived: v1.2.0 when any value is now encrypted to hybrid
 /// post-quantum keys (see `SecretsFile::restamp_schema_version`).
 pub fn rekey_inline_document(
@@ -1134,6 +1135,10 @@ pub fn rekey_inline_document(
     new_recipients: &[Recipient],
 ) -> Result<SecretsFile> {
     validate_strict(secrets)?;
+    // Encrypt to the same set that is recorded: one stanza per distinct key.
+    let mut deduped = new_recipients.to_vec();
+    dedupe_recipients(&mut deduped);
+    let new_recipients = deduped.as_slice();
 
     let mut out = secrets.clone();
     let mut rekeyed_any = false;
@@ -2044,6 +2049,22 @@ mod tests {
         .expect("rekey back to classic");
         assert_eq!(back.recipients, Some(vec![classic.to_string()]));
         assert_eq!(back.schema_version, "v1.1.0");
+
+        // A key listed twice is encrypted to and recorded once.
+        let twice = rekey_inline_document(
+            &back,
+            std::slice::from_ref(&classic_identity),
+            &[hybrid.clone(), hybrid.clone()],
+        )
+        .expect("rekey with a repeated key");
+        assert_eq!(twice.recipients, Some(vec![hybrid.to_string()]));
+        for credential in twice.projects[0].credentials.values() {
+            if let Some(value) = credential.value.as_deref() {
+                let census =
+                    seclusor_crypto::inline_recipient_stanza_census(value).expect("census");
+                assert_eq!((census.classic, census.hybrid), (0, 1));
+            }
+        }
 
         // A document without metadata does not gain any.
         let bare = fixture_rekey_document(&classic);

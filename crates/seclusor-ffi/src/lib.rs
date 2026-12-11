@@ -548,6 +548,8 @@ pub unsafe extern "C" fn seclusor_keyring_handle_free(handle: *mut SeclusorKeyri
 
 /// Add one recipient string (`age1...`) to a keyring handle.
 ///
+/// A recipient the handle already holds is not added again.
+///
 /// # Safety
 /// `handle` must be a valid mutable keyring handle pointer from this library.
 /// `recipient` must be a valid non-null C string.
@@ -562,7 +564,11 @@ pub unsafe extern "C" fn seclusor_keyring_handle_add_recipient(
         let mut parsed = parse_recipients(std::iter::once(recipient))?;
         // SAFETY: handle validated non-null; mutable access is exclusive per C caller contract.
         let keyring = unsafe { &mut *handle };
-        keyring.recipients.append(&mut parsed);
+        for recipient in parsed.drain(..) {
+            if !keyring.recipients.contains(&recipient) {
+                keyring.recipients.push(recipient);
+            }
+        }
         Ok(())
     }) {
         Ok(()) => SeclusorResult::Ok,
@@ -1542,11 +1548,14 @@ mod tests {
         let hybrid_identity =
             seclusor_crypto::Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
         let hybrid_c = cstring(&hybrid_identity.to_public().to_string());
-        // SAFETY: pointers valid.
-        assert_eq!(
-            unsafe { seclusor_keyring_handle_add_recipient(keyring, hybrid_c.as_ptr()) },
-            SeclusorResult::Ok
-        );
+        // Adding the same recipient twice keeps one: one stanza, one metadata entry.
+        for _ in 0..2 {
+            // SAFETY: pointers valid.
+            assert_eq!(
+                unsafe { seclusor_keyring_handle_add_recipient(keyring, hybrid_c.as_ptr()) },
+                SeclusorResult::Ok
+            );
+        }
         let input_c = cstring(input.to_str().expect("utf8"));
         let output = dir.path().join("out.age");
         let output_c = cstring(output.to_str().expect("utf8"));
@@ -1561,6 +1570,9 @@ mod tests {
             Some(vec![hybrid_identity.to_public().to_string()]),
             "rekey replaces recorded recipients"
         );
+        let census = seclusor_crypto::recipient_stanza_census(&fs::read(&output).expect("read"))
+            .expect("census");
+        assert_eq!((census.classic, census.hybrid), (0, 1));
         // SAFETY: handle was allocated by this library and not freed yet.
         unsafe { seclusor_keyring_handle_free(keyring) };
     }

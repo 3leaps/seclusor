@@ -287,7 +287,13 @@ impl SecretsFile {
     }
 
     /// The schema version [`Self::restamp_schema_version`] would set.
+    ///
+    /// An unsupported version is returned unchanged, so validation still
+    /// refuses the document rather than a restamp reinterpreting it.
     pub fn derived_schema_version(&self, holds_hybrid_ciphertext: bool) -> &str {
+        if !crate::constants::is_supported_schema_version(&self.schema_version) {
+            return &self.schema_version;
+        }
         let hybrid_metadata = self
             .recipients
             .as_deref()
@@ -366,6 +372,15 @@ mod tests {
             .expect_err("mixed");
         assert!(err.to_string().contains("one kind"), "{err}");
         assert_eq!(sf.schema_version, "v1.1.0", "refusal leaves the document");
+    }
+
+    #[test]
+    fn unsupported_versions_are_never_restamped() {
+        let mut sf = SecretsFile::new("app");
+        sf.schema_version = "v2.0.0".to_string();
+        assert_eq!(sf.derived_schema_version(true), "v2.0.0");
+        sf.restamp_schema_version(true);
+        assert_eq!(sf.schema_version, "v2.0.0");
     }
 
     #[test]

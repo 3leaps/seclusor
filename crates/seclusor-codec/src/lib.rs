@@ -1110,6 +1110,34 @@ mod tests {
         Identity::generate(seclusor_crypto::RecipientKind::Hybrid)
     }
 
+    /// A restamp never turns an unsupported version into a supported one: the
+    /// writers still refuse the document.
+    #[test]
+    fn writers_refuse_unsupported_versions_with_hybrid_targets() {
+        let hybrid_identity = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid = hybrid_identity.to_public();
+        let mut doc = SecretsFile::new("demo");
+        doc.schema_version = "v2.0.0".to_string();
+        doc.projects[0].credentials.insert(
+            "API_KEY".to_string(),
+            seclusor_core::Credential::with_value("secret", "plain-value"),
+        );
+        encrypt_bundle(&doc, std::slice::from_ref(&hybrid)).expect_err("bundle refuses v2.0.0");
+        let inline = {
+            let mut supported = doc.clone();
+            supported.schema_version = "v1.0.0".to_string();
+            let mut inline =
+                encrypt_inline(&supported, std::slice::from_ref(&hybrid)).expect("inline");
+            inline.schema_version = "v2.0.0".to_string();
+            inline
+        };
+        serialize_inline_document(&inline).expect_err("inline refuses v2.0.0");
+        let mut with_metadata = doc.clone();
+        with_metadata.recipients = Some(vec![hybrid.to_string()]);
+        encrypt_bundle_with_passphrase(&with_metadata, "pass")
+            .expect_err("passphrase bundle refuses v2.0.0");
+    }
+
     #[test]
     fn stamped_copy_borrows_when_unchanged_and_wipes_its_credentials() {
         let mut doc = SecretsFile::new("demo");
@@ -1308,6 +1336,9 @@ mod tests {
             b64(b"age-encryption.org/v1\n-> X25519 AAAA\nAAAA\n--- short\n"),
             b64(format!("age-encryption.org/v1\n{mac}\npayload").as_bytes()),
             b64(format!("age-encryption.org/v2\n-> X25519 AAAA\nAAAA\n{mac}\n").as_bytes()),
+            // Unterminated MAC line; malformed stanza body (NUL) under a good MAC.
+            b64(b"age-encryption.org/v1\n-> X25519 AAAA\nAAAA\n---"),
+            b64(format!("age-encryption.org/v1\n-> mlkem768x25519 x\nA\0AA\n{mac}\n").as_bytes()),
         ] {
             let mut broken_doc = doc.clone();
             broken_doc.projects[0].credentials.insert(

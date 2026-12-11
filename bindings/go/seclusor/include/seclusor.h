@@ -130,6 +130,8 @@ void seclusor_keyring_handle_free(struct SeclusorKeyringHandle *handle);
 /**
  * Add one recipient string (`age1...`) to a keyring handle.
  *
+ * A recipient the handle already holds is not added again.
+ *
  * # Safety
  * `handle` must be a valid mutable keyring handle pointer from this library.
  * `recipient` must be a valid non-null C string.
