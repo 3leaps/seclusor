@@ -175,9 +175,18 @@ pub fn load_identity_file(path: impl AsRef<Path>) -> Result<Vec<Identity>> {
 
 /// Encrypt plaintext for one or more recipients.
 ///
-/// At most [`MAX_RECIPIENTS`] recipients; the result always fits the header
-/// limits that decryption enforces.
+/// At most [`MAX_RECIPIENTS`] distinct recipients; the result always fits the
+/// header limits that decryption enforces. A recipient listed more than once
+/// gets one stanza, so the header always has one stanza per distinct key (the
+/// set that document `recipients` metadata records).
 pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
+    let distinct: Vec<Recipient> = recipients
+        .iter()
+        .filter(|recipient| seen.insert(*recipient))
+        .cloned()
+        .collect();
+    let recipients = distinct.as_slice();
     if recipients.is_empty() {
         return Err(CryptoError::MissingRecipients);
     }
@@ -1151,6 +1160,18 @@ mod tests {
             decrypt(&ciphertext, &[classic]),
             Err(CryptoError::DecryptionFailed)
         ));
+    }
+
+    #[test]
+    fn a_repeated_recipient_gets_one_stanza() {
+        for kind in [RecipientKind::Classic, RecipientKind::Hybrid] {
+            let identity = Identity::generate(kind);
+            let recipient = identity.to_public();
+            let ct =
+                encrypt(b"v", &[recipient.clone(), recipient.clone(), recipient]).expect("encrypt");
+            assert_eq!(recipient_stanza_census(&ct).expect("census").total(), 1);
+            assert_eq!(decrypt(&ct, &[identity]).expect("decrypt"), b"v");
+        }
     }
 
     #[test]

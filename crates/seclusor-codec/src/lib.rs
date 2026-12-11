@@ -1138,6 +1138,50 @@ mod tests {
             .expect_err("passphrase bundle refuses v2.0.0");
     }
 
+    /// A repeated target gets one stanza, matching the one metadata entry it is
+    /// recorded as, through every codec writer.
+    #[test]
+    fn repeated_targets_match_recorded_recipients() {
+        for kind in [
+            seclusor_crypto::RecipientKind::Classic,
+            seclusor_crypto::RecipientKind::Hybrid,
+        ] {
+            let identity = Identity::generate(kind);
+            let target = identity.to_public();
+            let twice = [target.clone(), target.clone()];
+            let mut plain = SecretsFile::new("demo");
+            plain.projects[0].credentials.insert(
+                "API_KEY".to_string(),
+                seclusor_core::Credential::with_value("secret", "plain-value"),
+            );
+
+            let inline = encrypt_inline(&plain, &twice).expect("inline");
+            for credential in inline.projects[0].credentials.values() {
+                let value = credential.value.as_deref().expect("value");
+                let census =
+                    seclusor_crypto::inline_recipient_stanza_census(value).expect("census");
+                assert_eq!(census.total(), 1);
+            }
+
+            let bundle = encrypt_bundle(&plain, &twice).expect("bundle");
+            assert_eq!(
+                seclusor_crypto::recipient_stanza_census(&bundle)
+                    .expect("census")
+                    .total(),
+                1
+            );
+            let converted =
+                convert_inline_to_bundle(&inline, std::slice::from_ref(&identity), &twice)
+                    .expect("convert");
+            assert_eq!(
+                seclusor_crypto::recipient_stanza_census(&converted)
+                    .expect("census")
+                    .total(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn stamped_copy_borrows_when_unchanged_and_wipes_its_credentials() {
         let mut doc = SecretsFile::new("demo");
