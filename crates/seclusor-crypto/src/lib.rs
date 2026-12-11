@@ -476,12 +476,11 @@ pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
             *slot = slot.saturating_add(1);
         }
         // Header ends at the MAC line; stop so payload bytes cannot inflate counts.
+        // The limits pre-scan has already refused a malformed MAC line, but it
+        // leaves a header that never reaches one to the age parser; here that
+        // is refused.
         if line.starts_with(b"---") {
-            let mac = line.strip_prefix(b"--- ").unwrap_or_default();
-            ended_with_mac = mac.len() == 43
-                && mac
-                    .iter()
-                    .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+            ended_with_mac = true;
             break;
         }
     }

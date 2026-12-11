@@ -878,6 +878,34 @@ mod tests {
         TEST_IDENTITY.parse::<Identity>().expect("id").to_public()
     }
 
+    /// A header carrying the expected stanzas plus an extra stanza of another
+    /// kind (plugin, unknown, scrypt) does not match a recipient set.
+    #[test]
+    fn stanza_check_refuses_extra_stanzas_of_other_kinds() {
+        let real = seclusor_crypto::encrypt(b"v", &[fixture_recipient()]).expect("encrypt");
+        let mac_at = real
+            .windows(4)
+            .position(|w| w == b"\n---")
+            .expect("mac line")
+            + 1;
+        let with_extra = |extra: &[u8]| [&real[..mac_at], extra, &real[mac_at..]].concat();
+        let expected = StanzaCensus {
+            classic: 1,
+            ..StanzaCensus::default()
+        };
+        ensure_bundle_stanza_count_matches(&real, expected).expect("exact match");
+        let err =
+            ensure_bundle_stanza_count_matches(&with_extra(b"-> piv-p256 x\nAAAA\n"), expected)
+                .expect_err("plugin stanza refused");
+        assert!(err.to_string().contains("mismatch"), "{err}");
+        // age itself refuses scrypt beside another stanza; refused either way.
+        ensure_bundle_stanza_count_matches(
+            &with_extra(b"-> scrypt c2FsdHNhbHRzYWx0c2FsdA 18\nAAAA\n"),
+            expected,
+        )
+        .expect_err("scrypt stanza refused");
+    }
+
     #[test]
     fn coverage_ok_when_rewriting_only_encrypted_field() {
         let r = fixture_recipient();

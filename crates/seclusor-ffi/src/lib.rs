@@ -1509,6 +1509,18 @@ mod tests {
     }
 
     #[test]
+    fn inline_size_error_keeps_recipient_count_and_remedy() {
+        let err = FfiError::from(SeclusorError::InlineDocumentTooLarge {
+            actual: 3_000_000,
+            max: 2_097_152,
+            recipients: Some(10),
+        });
+        assert_eq!(err.code, SeclusorResult::ValidationError);
+        assert!(err.message.contains("10 recipients"), "{}", err.message);
+        assert!(err.message.contains("--to bundle"), "{}", err.message);
+    }
+
+    #[test]
     fn keyring_rekey_to_hybrid_recipient_stamps_v1_2_0() {
         let dir = tempfile::tempdir().expect("temp dir");
         let classic_identity = TEST_IDENTITY
