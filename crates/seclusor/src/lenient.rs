@@ -31,19 +31,23 @@ pub(crate) fn handle_unset_lenient_bytes(args: UnsetArgs, bytes: Vec<u8>) -> Cli
 }
 
 /// Re-derive the schema version as the strict writer does, for a document
-/// that holds no ciphertext (the lenient path only handles those): a `v1.2.0`
-/// stamp drops to `v1.1.0` with `recipients`, or `v1.0.0` without, unless the
-/// recorded recipients are hybrid. A `recipients` field that is not a list of
-/// strings leaves the version as it is.
+/// that holds no ciphertext (the lenient path only handles those): hybrid
+/// `recipients` mean `v1.2.0`; otherwise a `v1.2.0` stamp drops to `v1.1.0`
+/// with `recipients`, or `v1.0.0` without. A `recipients` field that is not a
+/// list of strings, or an unsupported version, leaves the version as it is.
 fn restamp_without_ciphertext(root: &mut serde_json::Value) {
     let Some(object) = root.as_object_mut() else {
         return;
     };
-    if object.get("schema_version").and_then(|v| v.as_str()) != Some(SCHEMA_VERSION_V1_2_0) {
+    let Some(current) = object.get("schema_version").and_then(|v| v.as_str()) else {
+        return;
+    };
+    if !seclusor_core::constants::is_supported_schema_version(current) {
         return;
     }
+    let stale_v1_2_0 = current == SCHEMA_VERSION_V1_2_0;
     let version = match object.get("recipients") {
-        None | Some(serde_json::Value::Null) => SCHEMA_VERSION,
+        None | Some(serde_json::Value::Null) if stale_v1_2_0 => SCHEMA_VERSION,
         Some(serde_json::Value::Array(items)) => {
             let Some(recipients) = items
                 .iter()
@@ -53,11 +57,14 @@ fn restamp_without_ciphertext(root: &mut serde_json::Value) {
                 return;
             };
             if seclusor_core::validate::any_hybrid_recipient_shape(&recipients) {
+                SCHEMA_VERSION_V1_2_0
+            } else if stale_v1_2_0 {
+                SCHEMA_VERSION_V1_1_0
+            } else {
                 return;
             }
-            SCHEMA_VERSION_V1_1_0
         }
-        Some(_) => return,
+        _ => return,
     };
     object.insert(
         "schema_version".to_string(),
@@ -249,5 +256,24 @@ mod tests {
             "v1.2.0"
         );
         assert_eq!(restamped(r#"{"schema_version":"v1.1.0"}"#), "v1.1.0");
+        assert_eq!(
+            restamped(&format!(
+                r#"{{"schema_version":"v1.1.0","recipients":["{classic}"]}}"#
+            )),
+            "v1.1.0"
+        );
+        // Hybrid metadata under an older version is raised, as on a strict write.
+        assert_eq!(
+            restamped(&format!(
+                r#"{{"schema_version":"v1.1.0","recipients":["{hybrid}"]}}"#
+            )),
+            "v1.2.0"
+        );
+        assert_eq!(
+            restamped(&format!(
+                r#"{{"schema_version":"v9.0.0","recipients":["{hybrid}"]}}"#
+            )),
+            "v9.0.0"
+        );
     }
 }
