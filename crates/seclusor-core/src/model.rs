@@ -3,7 +3,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::constants::{INLINE_CIPHERTEXT_PREFIX, SCHEMA_VERSION, SCHEMA_VERSION_V1_1_0};
+use crate::constants::{
+    INLINE_CIPHERTEXT_PREFIX, SCHEMA_VERSION, SCHEMA_VERSION_V1_1_0, SCHEMA_VERSION_V1_2_0,
+};
 use crate::validate::normalize_description;
 
 /// A seclusor secrets file containing one or more projects.
@@ -21,8 +23,9 @@ pub struct SecretsFile {
     pub description: Option<String>,
     /// Optional whole-document age recipient public keys (schema v1.1.0+).
     ///
-    /// Absent on v1.0.0 documents. When present, must be sorted, deduped, and
-    /// structurally valid age recipients (see ADR-0012).
+    /// Absent on v1.0.0 documents. When present, must be sorted, deduped,
+    /// structurally valid age recipients of a single kind (see ADR-0012).
+    /// Hybrid post-quantum keys require schema v1.2.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipients: Option<Vec<String>>,
     pub projects: Vec<Project>,
@@ -246,17 +249,66 @@ impl SecretsFile {
             .any(|p| p.credentials.values().any(|c| c.is_inline_encrypted()))
     }
 
-    /// Persist whole-document recipient metadata and rewrite schema to v1.1.0.
+    /// Persist whole-document recipient metadata and rewrite the schema version.
     ///
     /// Normalizes input: trim, validate structural age-recipient shape, sort,
-    /// and dedupe. Empty or invalid sets fail closed.
+    /// dedupe, and require a single key kind. Empty, invalid or mixed sets fail
+    /// closed. The schema becomes v1.2.0 for hybrid keys, else v1.1.0.
     ///
     /// Policy about *when* establishment is permitted lives in the CLI.
     pub fn establish_recipients(&mut self, recipients: Vec<String>) -> crate::error::Result<()> {
         let normalized = crate::validate::normalize_recipients(recipients)?;
-        self.schema_version = SCHEMA_VERSION_V1_1_0.to_string();
+        self.schema_version = if crate::validate::any_hybrid_recipient_shape(&normalized) {
+            SCHEMA_VERSION_V1_2_0
+        } else {
+            SCHEMA_VERSION_V1_1_0
+        }
+        .to_string();
         self.recipients = Some(normalized);
         Ok(())
+    }
+
+    /// Re-derive the schema version from what the document holds.
+    ///
+    /// `holds_hybrid_ciphertext` says whether any ciphertext the document is
+    /// written as (inline values, or the bundle around it) is encrypted to
+    /// hybrid post-quantum keys; core cannot inspect ciphertext, so the codec
+    /// layer decides it.
+    ///
+    /// - Hybrid ciphertext or hybrid `recipients` metadata: v1.2.0, so a release
+    ///   that cannot read hybrid keys refuses the document by version.
+    /// - Otherwise a v1.2.0 document drops back to v1.1.0 when it records
+    ///   `recipients`, or v1.0.0 when it does not.
+    /// - v1.0.0 and v1.1.0 documents without hybrid keys are left as they are.
+    pub fn restamp_schema_version(&mut self, holds_hybrid_ciphertext: bool) {
+        self.schema_version = self
+            .derived_schema_version(holds_hybrid_ciphertext)
+            .to_string();
+    }
+
+    /// The schema version [`Self::restamp_schema_version`] would set.
+    ///
+    /// An unsupported version is returned unchanged, so validation still
+    /// refuses the document rather than a restamp reinterpreting it.
+    pub fn derived_schema_version(&self, holds_hybrid_ciphertext: bool) -> &str {
+        if !crate::constants::is_supported_schema_version(&self.schema_version) {
+            return &self.schema_version;
+        }
+        let hybrid_metadata = self
+            .recipients
+            .as_deref()
+            .is_some_and(crate::validate::any_hybrid_recipient_shape);
+        if holds_hybrid_ciphertext || hybrid_metadata {
+            SCHEMA_VERSION_V1_2_0
+        } else if self.schema_version == SCHEMA_VERSION_V1_2_0 {
+            if self.recipients.is_some() {
+                SCHEMA_VERSION_V1_1_0
+            } else {
+                SCHEMA_VERSION
+            }
+        } else {
+            &self.schema_version
+        }
     }
 }
 
@@ -297,6 +349,72 @@ impl Credential {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CLASSIC: &str = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+
+    fn hybrid() -> String {
+        format!("age1pq1{}", "q".repeat(1952))
+    }
+
+    #[test]
+    fn establish_recipients_stamps_by_kind() {
+        let mut sf = SecretsFile::new("app");
+        sf.establish_recipients(vec![CLASSIC.to_string()])
+            .expect("classic");
+        assert_eq!(sf.schema_version, "v1.1.0");
+        sf.establish_recipients(vec![hybrid()]).expect("hybrid");
+        assert_eq!(sf.schema_version, "v1.2.0");
+        sf.establish_recipients(vec![CLASSIC.to_string()])
+            .expect("back to classic");
+        assert_eq!(sf.schema_version, "v1.1.0");
+        let err = sf
+            .establish_recipients(vec![CLASSIC.to_string(), hybrid()])
+            .expect_err("mixed");
+        assert!(err.to_string().contains("one kind"), "{err}");
+        assert_eq!(sf.schema_version, "v1.1.0", "refusal leaves the document");
+    }
+
+    #[test]
+    fn unsupported_versions_are_never_restamped() {
+        let mut sf = SecretsFile::new("app");
+        sf.schema_version = "v2.0.0".to_string();
+        assert_eq!(sf.derived_schema_version(true), "v2.0.0");
+        sf.restamp_schema_version(true);
+        assert_eq!(sf.schema_version, "v2.0.0");
+    }
+
+    #[test]
+    fn restamp_schema_version_follows_hybrid_content() {
+        // No metadata: hybrid ciphertext stamps v1.2.0, and loses it again.
+        let mut sf = SecretsFile::new("app");
+        sf.restamp_schema_version(false);
+        assert_eq!(sf.schema_version, "v1.0.0");
+        sf.restamp_schema_version(true);
+        assert_eq!(sf.schema_version, "v1.2.0");
+        sf.restamp_schema_version(false);
+        assert_eq!(sf.schema_version, "v1.0.0");
+
+        // Classic metadata: v1.1.0 stays v1.1.0; v1.2.0 drops to v1.1.0.
+        sf.establish_recipients(vec![CLASSIC.to_string()])
+            .expect("classic");
+        sf.restamp_schema_version(false);
+        assert_eq!(sf.schema_version, "v1.1.0");
+        sf.restamp_schema_version(true);
+        assert_eq!(sf.schema_version, "v1.2.0");
+        sf.restamp_schema_version(false);
+        assert_eq!(sf.schema_version, "v1.1.0");
+
+        // Hybrid metadata keeps v1.2.0 even with no hybrid ciphertext.
+        sf.establish_recipients(vec![hybrid()]).expect("hybrid");
+        sf.restamp_schema_version(false);
+        assert_eq!(sf.schema_version, "v1.2.0");
+
+        // A v1.1.0 document without metadata is left alone.
+        let mut legacy = SecretsFile::new("app");
+        legacy.schema_version = "v1.1.0".to_string();
+        legacy.restamp_schema_version(false);
+        assert_eq!(legacy.schema_version, "v1.1.0");
+    }
 
     #[test]
     fn new_secrets_file() {

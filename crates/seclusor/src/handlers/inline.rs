@@ -1,19 +1,15 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use seclusor_codec::{
-    decrypt_inline, encrypt_inline, ensure_no_plaintext_credential_values,
-    project_plaintext_at_rest,
-};
+use seclusor_codec::{decrypt_inline, encrypt_inline, project_plaintext_at_rest};
 use seclusor_core::constants::MAX_SECRETS_DOC_BYTES;
-use seclusor_core::validate::validate_strict;
 use seclusor_core::{SeclusorError, SecretsFile};
 use zeroize::Zeroizing;
 
 use crate::cli::{InlineDecryptArgs, InlineEncryptArgs, InlineSubcommand};
 use crate::error::{CliError, CliResult};
 use crate::io::{read_secrets_file, secrets_from_bytes, write_secrets_file};
-use crate::resolve::{resolve_document_recipients, resolve_identities};
+use crate::resolve::{resolve_identities, resolve_recipients};
 
 pub(crate) fn handle_inline_command(command: InlineSubcommand) -> CliResult<()> {
     match command {
@@ -25,32 +21,22 @@ pub(crate) fn handle_inline_command(command: InlineSubcommand) -> CliResult<()> 
 pub(crate) fn handle_inline_encrypt(args: InlineEncryptArgs) -> CliResult<()> {
     // Resolve recipients before consuming stdin or reading input files so
     // invalid/missing recipient options fail fast without blocking on a pipe.
-    let recipients = resolve_document_recipients(&args.recipients)?;
+    let recipients = resolve_recipients(&args.recipients)?;
     let secrets = if args.input == Path::new("-") {
         read_secrets_stdin_bounded()?
     } else {
         read_secrets_file(&args.input)?
     };
     let encrypted = encrypt_inline(&secrets, &recipients)?;
-    validate_strict(&encrypted)?;
-    ensure_no_plaintext_credential_values(&encrypted)?;
+    // Stamps, checks the JSON-at-rest policy and the size limit before output.
+    let out = seclusor_codec::serialize_inline_document(&encrypted)?;
 
     if args.output == Path::new("-") {
-        let mut out = serde_json::to_vec_pretty(&encrypted)?;
-        if !out.ends_with(b"\n") {
-            out.push(b'\n');
-        }
-        if out.len() > MAX_SECRETS_DOC_BYTES {
-            return Err(CliError::Core(SeclusorError::DocumentTooLarge {
-                actual: out.len(),
-                max: MAX_SECRETS_DOC_BYTES,
-            }));
-        }
         let mut stdout = io::stdout().lock();
         stdout.write_all(&out)?;
         stdout.flush()?;
     } else {
-        write_secrets_file(&args.output, &encrypted, false)?;
+        seclusor_crypto::acl::write_private_file(&args.output, &out, false)?;
         println!("{}", args.output.display());
     }
     Ok(())

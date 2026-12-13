@@ -18,12 +18,9 @@ use crate::handlers::encrypted_write::{
     render_recipient_delta,
 };
 use crate::io::{probe_write_target, WriteTargetProbe};
-use crate::resolve::{resolve_document_recipients, resolve_identities_with_sources};
-use seclusor_codec::{
-    ensure_no_plaintext_credential_values, mutate_bundle, reencrypt_all_inline, DocumentSource,
-};
-use seclusor_core::constants::MAX_SECRETS_DOC_BYTES;
-use seclusor_core::validate::{compare_recipient_sets, validate_strict, RecipientSetRelation};
+use crate::resolve::{resolve_identities_with_sources, resolve_recipients};
+use seclusor_codec::{mutate_bundle, reencrypt_all_inline, DocumentSource};
+use seclusor_core::validate::{compare_recipient_sets, RecipientSetRelation};
 use seclusor_core::SeclusorError;
 #[cfg(test)]
 use seclusor_crypto::Identity;
@@ -46,7 +43,7 @@ pub(crate) fn handle_rekey_with_policy(
         ));
     }
     // New targets are resolved once and checked before anything is read or unlocked.
-    let new_recipients = resolve_document_recipients(&args.recipients)?;
+    let new_recipients = resolve_recipients(&args.recipients)?;
     let output_path = args.output.clone().unwrap_or_else(|| args.file.clone());
     let in_place = classify_rekey_output(&args.file, args.output.as_deref())?;
     let input_path = if in_place {
@@ -98,7 +95,7 @@ pub(crate) fn handle_rekey_with_policy(
             if let Some(meta) = secrets.recipients.as_deref() {
                 // When rekeying *to* a new set, stanza mismatch vs old metadata is expected
                 // only if already heterogeneous — check fields against each other.
-                let expected = meta.len();
+                let expected = crate::handlers::encrypted_write::metadata_census(meta);
                 if let Err(e) = crate::handlers::encrypted_write::ensure_inline_stanza_count_matches(
                     &secrets, expected,
                 ) {
@@ -116,19 +113,7 @@ pub(crate) fn handle_rekey_with_policy(
             secrets = result.secrets;
             // Always establish/replace metadata with the new canonical set.
             secrets.establish_recipients(new_strings.clone())?;
-            ensure_no_plaintext_credential_values(&secrets)?;
-            validate_strict(&secrets)?;
-
-            let mut out = serde_json::to_vec_pretty(&secrets)?;
-            if !out.ends_with(b"\n") {
-                out.push(b'\n');
-            }
-            if out.len() > MAX_SECRETS_DOC_BYTES {
-                return Err(CliError::Core(SeclusorError::DocumentTooLarge {
-                    actual: out.len(),
-                    max: MAX_SECRETS_DOC_BYTES,
-                }));
-            }
+            let out = seclusor_codec::serialize_inline_document(&secrets)?;
 
             if in_place {
                 eprintln!("warning: overwriting {} in place", args.file.display());
@@ -214,11 +199,9 @@ pub(crate) fn handle_rekey_with_policy(
             let result = reencrypt_all_inline(&secrets, &identities, &new_recipients)?;
             secrets = result.secrets;
             apply_establishment(&mut secrets, &new_strings)?;
-            ensure_no_plaintext_credential_values(&secrets)?;
-            let mut out = serde_json::to_vec_pretty(&secrets)?;
-            if !out.ends_with(b"\n") {
-                out.push(b'\n');
-            }
+            // Size-checked before anything is written (inline values carry a
+            // header per recipient, so a rekey can grow the document).
+            let out = seclusor_codec::serialize_inline_document(&secrets)?;
             if in_place {
                 eprintln!("warning: overwriting {} in place", args.file.display());
                 atomic_write_ciphertext(
@@ -252,11 +235,9 @@ pub(crate) fn handle_rekey_with_policy(
             let result = reencrypt_all_inline(&secrets, &identities, &new_recipients)?;
             secrets = result.secrets;
             apply_establishment(&mut secrets, &new_strings)?;
-            ensure_no_plaintext_credential_values(&secrets)?;
-            let mut out = serde_json::to_vec_pretty(&secrets)?;
-            if !out.ends_with(b"\n") {
-                out.push(b'\n');
-            }
+            // Size-checked before anything is written (inline values carry a
+            // header per recipient, so a rekey can grow the document).
+            let out = seclusor_codec::serialize_inline_document(&secrets)?;
             if in_place {
                 eprintln!("warning: overwriting {} in place", args.file.display());
                 atomic_write_ciphertext(

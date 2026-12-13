@@ -1096,12 +1096,15 @@ pub fn discover_recipients(opts: &RecipientDiscoveryOptions) -> Result<Vec<Recip
 }
 
 /// Rekey bundle ciphertext by decrypting with old identities and encrypting with new recipients.
+///
+/// The plaintext is carried over byte for byte: a secrets-document interior
+/// keeps its `schema_version` and `recipients` metadata. Use the codec's
+/// document functions to rewrite a secrets document to a new recipient set.
 pub fn rekey_bundle_ciphertext(
     ciphertext: &[u8],
     old_identities: &[Identity],
     new_recipients: &[Recipient],
 ) -> Result<Vec<u8>> {
-    ensure_document_targets(new_recipients)?;
     let plaintext = seclusor_crypto::decrypt(ciphertext, old_identities)?;
     Ok(seclusor_crypto::encrypt(&plaintext, new_recipients)?)
 }
@@ -1112,7 +1115,6 @@ pub fn rekey_inline_value(
     old_identities: &[Identity],
     new_recipients: &[Recipient],
 ) -> Result<String> {
-    ensure_document_targets(new_recipients)?;
     let plaintext = seclusor_crypto::decrypt_inline_value(inline_ciphertext, old_identities)?;
     Ok(seclusor_crypto::encrypt_inline_value(
         &plaintext,
@@ -1122,16 +1124,24 @@ pub fn rekey_inline_value(
 
 /// Rekey all inline ciphertext values in a secrets document.
 ///
-/// Plaintext values and `ref` credentials are preserved as-is.
+/// Plaintext values and `ref` credentials are preserved as-is. A document that
+/// records `recipients` metadata has it replaced by `new_recipients`; a key listed
+/// more than once is encrypted to and recorded once. The schema
+/// version is re-derived: v1.2.0 when any value is now encrypted to hybrid
+/// post-quantum keys (see `SecretsFile::restamp_schema_version`).
 pub fn rekey_inline_document(
     secrets: &SecretsFile,
     old_identities: &[Identity],
     new_recipients: &[Recipient],
 ) -> Result<SecretsFile> {
-    ensure_document_targets(new_recipients)?;
     validate_strict(secrets)?;
+    // Encrypt to the same set that is recorded: one stanza per distinct key.
+    let mut deduped = new_recipients.to_vec();
+    dedupe_recipients(&mut deduped);
+    let new_recipients = deduped.as_slice();
 
     let mut out = secrets.clone();
+    let mut rekeyed_any = false;
     for project in &mut out.projects {
         for (key, credential) in &mut project.credentials {
             match (&credential.value, &credential.reference) {
@@ -1152,6 +1162,7 @@ pub fn rekey_inline_document(
                         new_recipients,
                     )?;
                     credential.value = Some(rekeyed);
+                    rekeyed_any = true;
                 }
                 (None, Some(_)) => {}
                 (Some(_), Some(_)) | (None, None) => {
@@ -1164,16 +1175,23 @@ pub fn rekey_inline_document(
         }
     }
 
+    // Recorded `recipients` metadata names who the document is written to. Keeping
+    // the old set would let a later ordinary edit re-encrypt to recipients this
+    // rekey retired, so it is replaced by the new set (which also stamps it).
+    if out.recipients.is_some() {
+        out.establish_recipients(
+            new_recipients
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        )?;
+    }
+    let hybrid_targets = new_recipients
+        .iter()
+        .any(|recipient| matches!(recipient.kind(), seclusor_crypto::RecipientKind::Hybrid));
+    out.restamp_schema_version(rekeyed_any && hybrid_targets);
     validate_strict(&out)?;
     Ok(out)
-}
-
-/// Secrets documents (bundle and inline values) refuse hybrid target keys.
-fn ensure_document_targets(recipients: &[Recipient]) -> Result<()> {
-    seclusor_core::validate::ensure_document_target_recipients(
-        recipients.iter().map(ToString::to_string),
-    )?;
-    Ok(())
 }
 
 fn parse_recipients_env_value(value: &str) -> Result<Vec<Recipient>> {
@@ -1943,38 +1961,120 @@ mod tests {
     }
 
     #[test]
-    fn rekey_helpers_refuse_hybrid_document_targets() {
+    fn rekey_helpers_refuse_mixed_kind_targets() {
         let old_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
         let old_recipient = old_identity.to_public();
         let hybrid = Identity::generate(seclusor_crypto::RecipientKind::Hybrid).to_public();
         let targets = [old_recipient.clone(), hybrid];
-        let refused = |err: KeyringError| {
-            let msg = err.to_string();
-            assert!(
-                matches!(err, KeyringError::Core(_)) && msg.contains("hybrid post-quantum key"),
-                "{msg}"
-            );
-        };
 
         let document = fixture_rekey_document(&old_recipient);
-        refused(
-            rekey_inline_document(&document, std::slice::from_ref(&old_identity), &targets)
-                .expect_err("document"),
-        );
+        let err = rekey_inline_document(&document, std::slice::from_ref(&old_identity), &targets)
+            .expect_err("document");
+        assert!(matches!(err, KeyringError::Crypto(_)), "{err}");
         let inline = document.projects[0].credentials["ENC"]
             .value
             .clone()
             .expect("inline value");
-        refused(
-            rekey_inline_value(&inline, std::slice::from_ref(&old_identity), &targets)
-                .expect_err("value"),
-        );
+        let err = rekey_inline_value(&inline, std::slice::from_ref(&old_identity), &targets)
+            .expect_err("value");
+        assert!(matches!(err, KeyringError::Crypto(_)), "{err}");
         let bundle =
             seclusor_crypto::encrypt(b"{}", std::slice::from_ref(&old_recipient)).expect("bundle");
-        refused(
-            rekey_bundle_ciphertext(&bundle, std::slice::from_ref(&old_identity), &targets)
-                .expect_err("bundle"),
-        );
+        let err = rekey_bundle_ciphertext(&bundle, std::slice::from_ref(&old_identity), &targets)
+            .expect_err("bundle");
+        assert!(matches!(err, KeyringError::Crypto(_)), "{err}");
+    }
+
+    #[test]
+    fn rekey_inline_document_to_hybrid_stamps_schema_and_back() {
+        let classic_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let classic = classic_identity.to_public();
+        let hybrid_identity = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid = hybrid_identity.to_public();
+        let document = fixture_rekey_document(&classic);
+        assert_eq!(document.schema_version, "v1.0.0");
+
+        let forward = rekey_inline_document(
+            &document,
+            std::slice::from_ref(&classic_identity),
+            std::slice::from_ref(&hybrid),
+        )
+        .expect("rekey to hybrid");
+        assert_eq!(forward.schema_version, "v1.2.0");
+        let value = forward.projects[0].credentials["ENC"]
+            .value
+            .as_deref()
+            .expect("value");
+        let census = seclusor_crypto::inline_recipient_stanza_census(value).expect("census");
+        assert_eq!((census.classic, census.hybrid), (0, 1));
+
+        let back = rekey_inline_document(
+            &forward,
+            std::slice::from_ref(&hybrid_identity),
+            std::slice::from_ref(&classic),
+        )
+        .expect("rekey back to classic");
+        assert_eq!(back.schema_version, "v1.0.0");
+    }
+
+    #[test]
+    fn rekey_inline_document_replaces_recorded_recipients() {
+        let classic_identity = Identity::generate(seclusor_crypto::RecipientKind::Classic);
+        let classic = classic_identity.to_public();
+        let retired = Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public();
+        let hybrid_identity = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid = hybrid_identity.to_public();
+        let mut document = fixture_rekey_document(&classic);
+        // Metadata requires every value to be encrypted.
+        document.projects[0].credentials.remove("PLAIN");
+        document
+            .establish_recipients(vec![classic.to_string(), retired.to_string()])
+            .expect("establish");
+        assert_eq!(document.schema_version, "v1.1.0");
+
+        let forward = rekey_inline_document(
+            &document,
+            std::slice::from_ref(&classic_identity),
+            std::slice::from_ref(&hybrid),
+        )
+        .expect("rekey to hybrid");
+        assert_eq!(forward.recipients, Some(vec![hybrid.to_string()]));
+        assert_eq!(forward.schema_version, "v1.2.0");
+
+        let back = rekey_inline_document(
+            &forward,
+            std::slice::from_ref(&hybrid_identity),
+            std::slice::from_ref(&classic),
+        )
+        .expect("rekey back to classic");
+        assert_eq!(back.recipients, Some(vec![classic.to_string()]));
+        assert_eq!(back.schema_version, "v1.1.0");
+
+        // A key listed twice is encrypted to and recorded once.
+        let twice = rekey_inline_document(
+            &back,
+            std::slice::from_ref(&classic_identity),
+            &[hybrid.clone(), hybrid.clone()],
+        )
+        .expect("rekey with a repeated key");
+        assert_eq!(twice.recipients, Some(vec![hybrid.to_string()]));
+        for credential in twice.projects[0].credentials.values() {
+            if let Some(value) = credential.value.as_deref() {
+                let census =
+                    seclusor_crypto::inline_recipient_stanza_census(value).expect("census");
+                assert_eq!((census.classic, census.hybrid), (0, 1));
+            }
+        }
+
+        // A document without metadata does not gain any.
+        let bare = fixture_rekey_document(&classic);
+        let rekeyed = rekey_inline_document(
+            &bare,
+            std::slice::from_ref(&classic_identity),
+            std::slice::from_ref(&hybrid),
+        )
+        .expect("rekey bare");
+        assert!(rekeyed.recipients.is_none());
     }
 
     #[test]

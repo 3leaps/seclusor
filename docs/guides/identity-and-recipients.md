@@ -306,6 +306,18 @@ encrypted to one kind or the other.
   that exact value silences it, it silences only this warning, and it never
   overrides `--require-pq`.
 - **Decrypting** classic files always works.
+- **Secrets documents** (bundle and inline) accept hybrid recipients. A
+  document holding hybrid keys is written as schema `v1.2.0`, which releases
+  before v0.3.0 refuse to read. A document rekeyed back to classic recipients
+  returns to `v1.1.0` (or `v1.0.0` without `recipients` metadata).
+- **Inline documents and many hybrid recipients:** every inline value carries
+  its own header, with one stanza per recipient, and a hybrid stanza is much
+  larger than a classic one. Under the 2 MiB document limit, an inline document
+  holds roughly 830 values at 1 hybrid recipient, 310 at 3, 98 at 10 and 14 at
+  64 (40-character values; longer values such as certificates or keys reach
+  the limit sooner). A write that would exceed the limit is refused before
+  anything is written. Use inline for a few recipients and a bundle for teams:
+  `seclusor secrets convert --from inline --to bundle`.
 - **Reports:** `secrets validate`, `secrets blob verify` and the
   `blob rekey-batch` plan note classic or mixed recipients on stderr. With
   `--require-pq`, `validate` and `blob verify` exit non-zero on them.

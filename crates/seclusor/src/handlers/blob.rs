@@ -1719,16 +1719,16 @@ fn refuse_if_secrets_bundle_document(plaintext: &[u8]) -> CliResult<()> {
                     let Some(schema_version) = schema_version else {
                         return Err(serde::de::Error::custom("invalid"));
                     };
-                    let valid_schema = schema_version.as_str()
-                        == seclusor_core::constants::SCHEMA_VERSION
-                        || schema_version.as_str()
-                            == seclusor_core::constants::SCHEMA_VERSION_V1_1_0;
+                    let valid_schema = seclusor_core::constants::is_supported_schema_version(
+                        schema_version.as_str(),
+                    );
                     if !valid_schema || !has_projects {
                         return Err(serde::de::Error::custom("invalid"));
                     }
                     if has_recipients
-                        && schema_version.as_str()
-                            != seclusor_core::constants::SCHEMA_VERSION_V1_1_0
+                        && !seclusor_core::constants::schema_version_allows_recipients(
+                            schema_version.as_str(),
+                        )
                     {
                         return Err(serde::de::Error::custom("invalid"));
                     }
@@ -1816,16 +1816,16 @@ fn refuse_if_secrets_bundle_document(plaintext: &[u8]) -> CliResult<()> {
                         return Err(serde::de::Error::custom("invalid"));
                     }
 
-                    let valid_schema = schema_version.as_str()
-                        == seclusor_core::constants::SCHEMA_VERSION
-                        || schema_version.as_str()
-                            == seclusor_core::constants::SCHEMA_VERSION_V1_1_0;
+                    let valid_schema = seclusor_core::constants::is_supported_schema_version(
+                        schema_version.as_str(),
+                    );
                     if !valid_schema {
                         return Err(serde::de::Error::custom("invalid"));
                     }
                     if recipients.0
-                        && schema_version.as_str()
-                            != seclusor_core::constants::SCHEMA_VERSION_V1_1_0
+                        && !seclusor_core::constants::schema_version_allows_recipients(
+                            schema_version.as_str(),
+                        )
                     {
                         return Err(serde::de::Error::custom("invalid"));
                     }
@@ -11589,6 +11589,8 @@ mod tests {
             b"{\"schema_version\":\"v1.0.0\",\"unknown_field\":\"SECRET\",\"projects\":[]}",
             b"{\"schema_version\":\"v1.0.0\",\"schema_version\":\"v1.0.0\",\"projects\":[]}",
             b"{\"schema_version\":123,\"projects\":[]}",
+            b"{\"schema_version\":\"v1.3.0\",\"projects\":[]}",
+            b"{\"schema_version\":\"v1.0.0\",\"recipients\":[],\"projects\":[]}",
             b"{\"schema_version\":\"v1.1.0\",\"recipients\":[],\"projects\":[{\"project_slug\":\"demo\",\"credentials\":{\"API_KEY\":{\"type\":\"secret\",\"value\":\"s1\"},\"API_KEY\":null}}]}",
             b"{\"schema_version\":\"v1.1.0\",\"recipients\":[],\"projects\":[{\"project_slug\":\"demo\",\"credentials\":{\"API_KEY\":{\"type\":\"secret\",\"value\":\"s1\",\"value\":123}}}]}",
         ] {
@@ -11608,6 +11610,10 @@ mod tests {
             br#"{"schema_version":"v1.1.0","recipients":[],"projects":[{"project_slug":"demo","credentials":{"API_KEY":{"type":123,"type":"secret","value":false,"value":"s2","description":99,"description":null}}}]}"#,
             br#"{"schema_version":"v1.1.0","recipients":[],"projects":[["demo",null,{"API_KEY":{"type":"secret","value":"s2"}}]]}"#,
             br#"["v1.1.0",null,null,[],[["demo",null,{"API_KEY":{"type":"secret","value":"s2"}}]]]"#,
+            // Schema v1.2.0 (hybrid post-quantum targets), with and without metadata.
+            br#"{"schema_version":"v1.2.0","projects":[{"project_slug":"demo","credentials":{"API_KEY":{"type":"secret","value":"s1"}}}]}"#,
+            br#"{"schema_version":"v1.2.0","recipients":[],"projects":[{"project_slug":"demo","credentials":{"API_KEY":{"type":"secret","value":"s1"}}}]}"#,
+            br#"["v1.2.0",null,null,[],[["demo",null,{"API_KEY":{"type":"secret","value":"s2"}}]]]"#,
         ] {
             let err_valid_bundle = refuse_if_secrets_bundle_document(valid_bundle_json)
                 .expect_err("valid or duplicate-member bundle JSON must be refused");

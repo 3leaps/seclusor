@@ -259,10 +259,181 @@ pub fn detect_format(input: &[u8]) -> Result<StorageCodec> {
 }
 
 /// Encrypt an entire secrets document as bundle ciphertext.
+///
+/// The interior schema version is re-derived for the target set: v1.2.0 when
+/// the targets (or the `recipients` metadata) are hybrid post-quantum keys.
 pub fn encrypt_bundle(secrets: &SecretsFile, recipients: &[Recipient]) -> Result<Vec<u8>> {
     ensure_document_targets(recipients)?;
-    let plaintext = serialize_canonical_json(secrets)?;
+    // A bundle interior holds plaintext values; inline ciphertext inside a
+    // bundle is refused on read, so it is refused on write too (and the
+    // interior stamp can then follow the outer targets alone).
+    reject_nested_inline_in_bundle(secrets)?;
+    let interior = stamped_bundle_interior(secrets, any_hybrid_recipient(recipients));
+    let plaintext = zeroize::Zeroizing::new(serialize_canonical_json(&interior)?);
     Ok(seclusor_crypto::encrypt(&plaintext, recipients)?)
+}
+
+/// Whether any recipient in `recipients` is a hybrid post-quantum key.
+pub(crate) fn any_hybrid_recipient(recipients: &[Recipient]) -> bool {
+    recipients
+        .iter()
+        .any(|recipient| matches!(recipient.kind(), seclusor_crypto::RecipientKind::Hybrid))
+}
+
+/// The bundle interior with its schema version re-derived; borrowed when the
+/// version is already right, so no extra plaintext copy is made.
+fn stamped_bundle_interior(secrets: &SecretsFile, hybrid_targets: bool) -> StampedDocument<'_> {
+    restamped(secrets, hybrid_targets)
+}
+
+/// Re-derive the schema version of a JSON secrets document from its content.
+///
+/// A document holding any inline value encrypted to hybrid post-quantum keys,
+/// or hybrid `recipients` metadata, is stamped v1.2.0; see
+/// [`SecretsFile::restamp_schema_version`] for the full rule. Call this on
+/// every write of a JSON document.
+///
+/// # Errors
+///
+/// Fails closed when an inline value's age header cannot be read.
+pub fn stamp_document_schema_version(secrets: &mut SecretsFile) -> Result<()> {
+    let census = inline_value_census(secrets)?;
+    secrets.restamp_schema_version(census.any_hybrid);
+    Ok(())
+}
+
+/// [`stamp_document_schema_version`] without a copy when the version is
+/// already right: a plaintext document is cloned only if its stamp changes.
+pub fn stamped_document(secrets: &SecretsFile) -> Result<StampedDocument<'_>> {
+    let census = inline_value_census(secrets)?;
+    Ok(restamped(secrets, census.any_hybrid))
+}
+
+fn restamped(secrets: &SecretsFile, holds_hybrid: bool) -> StampedDocument<'_> {
+    let derived = secrets.derived_schema_version(holds_hybrid);
+    if derived == secrets.schema_version {
+        StampedDocument(Stamped::Borrowed(secrets))
+    } else {
+        let derived = derived.to_string();
+        let mut owned = secrets.clone();
+        owned.schema_version = derived;
+        StampedDocument(Stamped::Owned(owned))
+    }
+}
+
+/// A secrets document with its schema version re-derived.
+///
+/// Borrows the original when its version is already right. Otherwise it owns a
+/// copy, and because a working document can hold plaintext values, the copy's
+/// credential values, references and descriptions are zeroized when it is
+/// dropped.
+pub struct StampedDocument<'a>(Stamped<'a>);
+
+enum Stamped<'a> {
+    Borrowed(&'a SecretsFile),
+    Owned(SecretsFile),
+}
+
+impl std::ops::Deref for StampedDocument<'_> {
+    type Target = SecretsFile;
+
+    fn deref(&self) -> &SecretsFile {
+        match &self.0 {
+            Stamped::Borrowed(secrets) => secrets,
+            Stamped::Owned(secrets) => secrets,
+        }
+    }
+}
+
+impl Drop for StampedDocument<'_> {
+    fn drop(&mut self) {
+        if let Stamped::Owned(secrets) = &mut self.0 {
+            wipe_credentials(secrets);
+        }
+    }
+}
+
+/// Zeroize the credential content of a document copy before it is freed.
+fn wipe_credentials(secrets: &mut SecretsFile) {
+    use zeroize::Zeroize as _;
+    for project in &mut secrets.projects {
+        for credential in project.credentials.values_mut() {
+            credential.value.zeroize();
+            credential.reference.zeroize();
+            credential.description.zeroize();
+        }
+    }
+}
+
+/// Per-document summary of the inline values' recipient stanzas.
+struct InlineValueCensus {
+    any_hybrid: bool,
+    /// Largest recipient-stanza count of any one value.
+    max_recipients: Option<usize>,
+}
+
+fn inline_value_census(secrets: &SecretsFile) -> Result<InlineValueCensus> {
+    let mut summary = InlineValueCensus {
+        any_hybrid: false,
+        max_recipients: None,
+    };
+    for project in &secrets.projects {
+        for credential in project.credentials.values() {
+            let Some(value) = credential.value.as_deref() else {
+                continue;
+            };
+            if !value.starts_with(INLINE_CIPHERTEXT_PREFIX) {
+                continue;
+            }
+            let census = seclusor_crypto::inline_recipient_stanza_census(value)?;
+            // A value with no recipient stanza cannot be decrypted by anyone and
+            // gives no basis for a version: fail closed.
+            if census.total() == 0 {
+                return Err(seclusor_crypto::CryptoError::InvalidCiphertext.into());
+            }
+            summary.any_hybrid |= census.hybrid > 0;
+            summary.max_recipients = Some(
+                summary
+                    .max_recipients
+                    .map_or(census.total(), |max| max.max(census.total())),
+            );
+        }
+    }
+    Ok(summary)
+}
+
+/// Serialize an inline-encrypted JSON document for writing to disk.
+///
+/// Re-derives the schema version ([`stamp_document_schema_version`]), checks
+/// the JSON-at-rest policy, refuses direct plaintext values, and renders
+/// pretty JSON with a trailing newline. Output over
+/// [`MAX_SECRETS_DOC_BYTES`] is refused with
+/// [`SeclusorError::InlineDocumentTooLarge`], which names the recipient count
+/// and the bundle codec as the remedy. Nothing is written by this function.
+pub fn serialize_inline_document(secrets: &SecretsFile) -> Result<Vec<u8>> {
+    let census = inline_value_census(secrets)?;
+    let out = restamped(secrets, census.any_hybrid);
+    validate_strict(&out)?;
+    ensure_no_plaintext_credential_values(&out)?;
+
+    let mut data = serde_json::to_vec_pretty(&*out)?;
+    if !data.ends_with(b"\n") {
+        data.push(b'\n');
+    }
+    if data.len() > MAX_SECRETS_DOC_BYTES {
+        let recipients = out
+            .recipients
+            .as_ref()
+            .map(Vec::len)
+            .or(census.max_recipients);
+        return Err(SeclusorError::InlineDocumentTooLarge {
+            actual: data.len(),
+            max: MAX_SECRETS_DOC_BYTES,
+            recipients,
+        }
+        .into());
+    }
+    Ok(data)
 }
 
 /// Decrypt bundle ciphertext into a secrets document.
@@ -284,7 +455,9 @@ pub(crate) fn deserialize_bundle_interior(input: &[u8]) -> Result<SecretsFile> {
 
 /// Encrypt an entire secrets document with passphrase mode.
 pub fn encrypt_bundle_with_passphrase(secrets: &SecretsFile, passphrase: &str) -> Result<Vec<u8>> {
-    let plaintext = serialize_canonical_json(secrets)?;
+    reject_nested_inline_in_bundle(secrets)?;
+    let interior = stamped_bundle_interior(secrets, false);
+    let plaintext = zeroize::Zeroizing::new(serialize_canonical_json(&interior)?);
     Ok(seclusor_crypto::encrypt_with_passphrase(
         &plaintext, passphrase,
     )?)
@@ -337,6 +510,7 @@ pub fn encrypt_inline(secrets: &SecretsFile, recipients: &[Recipient]) -> Result
 
     // Metadata must match the set actually used to encrypt values.
     apply_target_recipients_metadata(&mut out, recipients)?;
+    stamp_document_schema_version(&mut out)?;
     // JSON-at-rest: recipients present ⇒ ciphertext values only.
     validate_strict(&out)?;
     Ok(out)
@@ -346,19 +520,18 @@ fn ensure_nonempty_recipients(recipients: &[Recipient]) -> Result<()> {
     ensure_document_targets(recipients)
 }
 
-/// Recipient checks shared by every document encryption entry point: the set
-/// is non-empty and holds no key kind that documents do not support.
+/// Recipient check shared by every document encryption entry point: the set
+/// is non-empty. Mixed classic and hybrid sets are refused by
+/// `seclusor-crypto` at encryption.
 pub(crate) fn ensure_document_targets(recipients: &[Recipient]) -> Result<()> {
     if recipients.is_empty() {
         return Err(CodecError::EmptyRecipientSet);
     }
-    seclusor_core::validate::ensure_document_target_recipients(
-        recipients.iter().map(ToString::to_string),
-    )?;
     Ok(())
 }
 
-/// Rewrite document `recipients` (+ schema v1.1.0) to the target encryption set.
+/// Rewrite document `recipients` (+ schema v1.1.0, or v1.2.0 for hybrid keys)
+/// to the target encryption set.
 fn apply_target_recipients_metadata(
     secrets: &mut SecretsFile,
     recipients: &[Recipient],
@@ -460,6 +633,7 @@ pub fn decrypt_inline_with_passphrase(
 pub fn project_plaintext_at_rest(secrets: &SecretsFile) -> Result<SecretsFile> {
     let mut out = secrets.clone();
     out.recipients = None;
+    stamp_document_schema_version(&mut out)?;
     validate_strict(&out)?;
     Ok(out)
 }
@@ -668,7 +842,7 @@ fn validate_structural_inline_shapes(secrets: &SecretsFile) -> Result<()> {
 /// Fail closed if a decrypted bundle still contains inline ciphertext markers.
 ///
 /// Nested bundle→inline is unsupported so [`LoadMode::Full`] remains truthful.
-fn reject_nested_inline_in_bundle(secrets: &SecretsFile) -> Result<()> {
+pub(crate) fn reject_nested_inline_in_bundle(secrets: &SecretsFile) -> Result<()> {
     for project in &secrets.projects {
         for (key, credential) in &project.credentials {
             if credential.is_inline_encrypted() {
@@ -932,79 +1106,471 @@ mod tests {
         assert_eq!(decrypted, secrets);
     }
 
-    fn hybrid_recipient() -> Recipient {
-        Identity::generate(seclusor_crypto::RecipientKind::Hybrid).to_public()
+    fn hybrid_identity() -> Identity {
+        Identity::generate(seclusor_crypto::RecipientKind::Hybrid)
     }
 
-    fn assert_hybrid_target_refused(result: Result<impl std::fmt::Debug>) {
-        let err = result.expect_err("hybrid document target must be refused");
-        let msg = err.to_string();
-        assert!(
-            matches!(err, CodecError::Core(_)) && msg.contains("hybrid post-quantum key"),
-            "{msg}"
+    /// A restamp never turns an unsupported version into a supported one: the
+    /// writers still refuse the document.
+    #[test]
+    fn writers_refuse_unsupported_versions_with_hybrid_targets() {
+        let hybrid_identity = Identity::generate(seclusor_crypto::RecipientKind::Hybrid);
+        let hybrid = hybrid_identity.to_public();
+        let mut doc = SecretsFile::new("demo");
+        doc.schema_version = "v2.0.0".to_string();
+        doc.projects[0].credentials.insert(
+            "API_KEY".to_string(),
+            seclusor_core::Credential::with_value("secret", "plain-value"),
+        );
+        encrypt_bundle(&doc, std::slice::from_ref(&hybrid)).expect_err("bundle refuses v2.0.0");
+        let inline = {
+            let mut supported = doc.clone();
+            supported.schema_version = "v1.0.0".to_string();
+            let mut inline =
+                encrypt_inline(&supported, std::slice::from_ref(&hybrid)).expect("inline");
+            inline.schema_version = "v2.0.0".to_string();
+            inline
+        };
+        serialize_inline_document(&inline).expect_err("inline refuses v2.0.0");
+        let mut with_metadata = doc.clone();
+        with_metadata.recipients = Some(vec![hybrid.to_string()]);
+        encrypt_bundle_with_passphrase(&with_metadata, "pass")
+            .expect_err("passphrase bundle refuses v2.0.0");
+    }
+
+    /// A repeated target gets one stanza, matching the one metadata entry it is
+    /// recorded as, through every codec writer.
+    #[test]
+    fn repeated_targets_match_recorded_recipients() {
+        for kind in [
+            seclusor_crypto::RecipientKind::Classic,
+            seclusor_crypto::RecipientKind::Hybrid,
+        ] {
+            let identity = Identity::generate(kind);
+            let target = identity.to_public();
+            let twice = [target.clone(), target.clone()];
+            let mut plain = SecretsFile::new("demo");
+            plain.projects[0].credentials.insert(
+                "API_KEY".to_string(),
+                seclusor_core::Credential::with_value("secret", "plain-value"),
+            );
+
+            let inline = encrypt_inline(&plain, &twice).expect("inline");
+            for credential in inline.projects[0].credentials.values() {
+                let value = credential.value.as_deref().expect("value");
+                let census =
+                    seclusor_crypto::inline_recipient_stanza_census(value).expect("census");
+                assert_eq!(census.total(), 1);
+            }
+
+            let bundle = encrypt_bundle(&plain, &twice).expect("bundle");
+            assert_eq!(
+                seclusor_crypto::recipient_stanza_census(&bundle)
+                    .expect("census")
+                    .total(),
+                1
+            );
+            let converted =
+                convert_inline_to_bundle(&inline, std::slice::from_ref(&identity), &twice)
+                    .expect("convert");
+            assert_eq!(
+                seclusor_crypto::recipient_stanza_census(&converted)
+                    .expect("census")
+                    .total(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn stamped_copy_borrows_when_unchanged_and_wipes_its_credentials() {
+        let mut doc = SecretsFile::new("demo");
+        let mut credential = seclusor_core::Credential::with_value("secret", "plain-value");
+        credential.description = Some("note".to_string());
+        doc.projects[0]
+            .credentials
+            .insert("API_KEY".to_string(), credential);
+
+        let same = restamped(&doc, false);
+        assert!(matches!(same.0, Stamped::Borrowed(_)));
+        let changed = restamped(&doc, true);
+        assert!(matches!(changed.0, Stamped::Owned(_)));
+        assert_eq!(changed.schema_version, "v1.2.0");
+        assert_eq!(changed.projects, doc.projects);
+
+        let mut copy = doc.clone();
+        wipe_credentials(&mut copy);
+        let wiped = &copy.projects[0].credentials["API_KEY"];
+        assert_eq!(
+            (&wiped.value, &wiped.reference, &wiped.description),
+            (&None, &None, &None)
         );
     }
 
     #[test]
-    fn document_encryption_refuses_hybrid_targets_without_metadata() {
-        // v1.0.0 document with no recipients metadata: the target set alone decides.
+    fn hybrid_bundle_without_metadata_is_stamped_v1_2_0() {
         let secrets = fixture_secrets();
         assert!(secrets.recipients.is_none());
-        let targets = [fixture_recipient(), hybrid_recipient()];
+        let identity = hybrid_identity();
+        let ciphertext = encrypt_bundle(&secrets, &[identity.to_public()]).expect("hybrid bundle");
+        let census = seclusor_crypto::recipient_stanza_census(&ciphertext).expect("census");
+        assert_eq!((census.classic, census.hybrid), (0, 1));
 
-        assert_hybrid_target_refused(encrypt_bundle(&secrets, &targets));
-        assert_hybrid_target_refused(encrypt_bundle(&secrets, &targets[1..]));
-        assert_hybrid_target_refused(encrypt_inline(&secrets, &targets[1..]));
+        let decrypted = decrypt_bundle(&ciphertext, std::slice::from_ref(&identity))
+            .expect("decrypt hybrid bundle");
+        assert_eq!(decrypted.schema_version, "v1.2.0");
+        assert!(decrypted.recipients.is_none());
+        assert_eq!(decrypted.projects, secrets.projects);
 
-        // Conversions refuse before decrypting: an identity or passphrase that
-        // cannot decrypt the source still yields the target refusal.
-        let stranger = Identity::generate(seclusor_crypto::RecipientKind::Classic);
-        let bundle = encrypt_bundle(&secrets, &targets[..1]).expect("classic bundle");
-        assert_hybrid_target_refused(convert_bundle_to_inline(
-            &bundle,
-            std::slice::from_ref(&stranger),
-            &targets[1..],
-        ));
-        assert_hybrid_target_refused(convert_bundle_to_inline_with_passphrase(
-            &bundle,
-            "not-the-passphrase",
-            &targets[1..],
-        ));
-        let inline = encrypt_inline(&secrets, &targets[..1]).expect("classic inline");
-        assert_hybrid_target_refused(convert_inline_to_bundle(
-            &inline,
-            std::slice::from_ref(&stranger),
-            &targets[1..],
-        ));
-        assert_hybrid_target_refused(convert_inline_to_bundle_with_passphrase(
-            &inline,
-            "not-the-passphrase",
-            &targets[1..],
-        ));
+        // Writing the same document to a classic set again drops the stamp.
+        let classic = encrypt_bundle(&decrypted, &[fixture_recipient()]).expect("classic");
+        let back = decrypt_bundle(&classic, &[fixture_identity()]).expect("decrypt classic");
+        assert_eq!(back.schema_version, "v1.0.0");
+
+        // Plaintext export of a hybrid working copy is not stamped v1.2.0.
+        let at_rest = project_plaintext_at_rest(&decrypted).expect("plaintext projection");
+        assert_eq!(at_rest.schema_version, "v1.0.0");
     }
 
     #[test]
-    fn bundle_file_refusal_leaves_destination_untouched() {
+    fn hybrid_inline_document_records_metadata_and_v1_2_0() {
+        let identity = hybrid_identity();
+        let recipient = identity.to_public();
+        let inline = encrypt_inline(&fixture_secrets(), std::slice::from_ref(&recipient))
+            .expect("hybrid inline");
+        assert_eq!(inline.schema_version, "v1.2.0");
+        assert_eq!(inline.recipients, Some(vec![recipient.to_string()]));
+        validate_strict(&inline).expect("hybrid inline validates");
+
+        let bytes = serialize_inline_document(&inline).expect("serialize");
+        assert!(bytes.ends_with(b"\n"));
+        let reread = deserialize_json(&bytes).expect("reread");
+        assert_eq!(reread, inline);
+        let decrypted = decrypt_inline(&reread, std::slice::from_ref(&identity)).expect("decrypt");
+        assert_eq!(
+            decrypted.projects[0].credentials["A_KEY"].value.as_deref(),
+            Some("a-value")
+        );
+    }
+
+    #[test]
+    fn conversions_restamp_for_the_target_kind() {
+        let secrets = fixture_secrets();
+        let hybrid = hybrid_identity();
+
+        // classic bundle -> hybrid inline
+        let classic_bundle = encrypt_bundle(&secrets, &[fixture_recipient()]).expect("bundle");
+        let inline = convert_bundle_to_inline(
+            &classic_bundle,
+            &[fixture_identity()],
+            &[hybrid.to_public()],
+        )
+        .expect("to hybrid inline");
+        assert_eq!(inline.schema_version, "v1.2.0");
+
+        // hybrid inline -> classic bundle: metadata and stamp follow the targets.
+        let bundle = convert_inline_to_bundle(
+            &inline,
+            std::slice::from_ref(&hybrid),
+            &[fixture_recipient()],
+        )
+        .expect("to classic bundle");
+        let interior = decrypt_bundle(&bundle, &[fixture_identity()]).expect("interior");
+        assert_eq!(interior.schema_version, "v1.1.0");
+        assert_eq!(
+            interior.recipients,
+            Some(vec![fixture_recipient().to_string()])
+        );
+
+        // hybrid inline -> hybrid bundle
+        let bundle = convert_inline_to_bundle(
+            &inline,
+            std::slice::from_ref(&hybrid),
+            &[hybrid.to_public()],
+        )
+        .expect("to hybrid bundle");
+        let interior = decrypt_bundle(&bundle, std::slice::from_ref(&hybrid)).expect("interior");
+        assert_eq!(interior.schema_version, "v1.2.0");
+    }
+
+    #[test]
+    fn mixed_kind_document_targets_are_refused_before_writing() {
+        let targets = [fixture_recipient(), hybrid_identity().to_public()];
+        let secrets = fixture_secrets();
+        assert!(matches!(
+            encrypt_bundle(&secrets, &targets),
+            Err(CodecError::Crypto(_))
+        ));
+        assert!(matches!(
+            encrypt_inline(&secrets, &targets),
+            Err(CodecError::Crypto(_))
+        ));
+
         let dir = tempfile::tempdir().expect("temp dir");
         let existing = dir.path().join("existing.age");
         std::fs::write(&existing, b"previous contents").expect("seed");
-        assert_hybrid_target_refused(encrypt_bundle_to_file(
-            &fixture_secrets(),
-            &[hybrid_recipient()],
-            &existing,
-        ));
+        encrypt_bundle_to_file(&secrets, &targets, &existing).expect_err("mixed refused");
         assert_eq!(
             std::fs::read(&existing).expect("read"),
             b"previous contents"
         );
-
         let fresh = dir.path().join("fresh.age");
-        assert_hybrid_target_refused(encrypt_bundle_to_file(
-            &fixture_secrets(),
-            &[hybrid_recipient()],
-            &fresh,
-        ));
+        encrypt_bundle_to_file(&secrets, &targets, &fresh).expect_err("mixed refused");
         assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn stamp_follows_inline_value_census() {
+        let classic = seclusor_crypto::encrypt_inline_value(b"c", &[fixture_recipient()])
+            .expect("classic value");
+        let hybrid = seclusor_crypto::encrypt_inline_value(b"h", &[hybrid_identity().to_public()])
+            .expect("hybrid value");
+        let mut doc = SecretsFile::new("demo");
+        doc.projects[0].credentials.insert(
+            "CLASSIC".to_string(),
+            seclusor_core::Credential::with_value("secret", &classic),
+        );
+        stamp_document_schema_version(&mut doc).expect("stamp");
+        assert_eq!(doc.schema_version, "v1.0.0");
+
+        doc.projects[0].credentials.insert(
+            "HYBRID".to_string(),
+            seclusor_core::Credential::with_value("secret", &hybrid),
+        );
+        stamp_document_schema_version(&mut doc).expect("stamp");
+        assert_eq!(doc.schema_version, "v1.2.0");
+        let bytes = serialize_inline_document(&doc).expect("serialize");
+        assert_eq!(
+            deserialize_json(&bytes).expect("reread").schema_version,
+            "v1.2.0"
+        );
+
+        let removed = unset_inline_value(&doc, "demo", "HYBRID").expect("unset");
+        assert_eq!(removed.secrets.schema_version, "v1.0.0");
+
+        // An unreadable inline header fails closed rather than guessing a version:
+        // too short, long enough but not an age header (ASCII and NUL bytes),
+        // an age version line without a MAC, and a header with no stanza.
+        // Standard padded base64, kept local so the codec gains no dependency.
+        let b64 = |bytes: &[u8]| {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::from("sec:age:v1:");
+            for chunk in bytes.chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+                for i in 0..4 {
+                    if i <= chunk.len() {
+                        out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                    } else {
+                        out.push('=');
+                    }
+                }
+            }
+            out
+        };
+        let mac = format!("--- {}", "A".repeat(43));
+        for broken in [
+            "sec:age:v1:AAAA".to_string(),
+            b64(&[b'A'; 36]),
+            b64(&[0u8; 36]),
+            b64(b"age-encryption.org/v1\n-> X25519 AAAA\nAAAA\n"),
+            b64(b"age-encryption.org/v1\n-> X25519 AAAA\nAAAA\n--- short\n"),
+            b64(format!("age-encryption.org/v1\n{mac}\npayload").as_bytes()),
+            b64(format!("age-encryption.org/v2\n-> X25519 AAAA\nAAAA\n{mac}\n").as_bytes()),
+            // Unterminated MAC line; malformed stanza body (NUL) under a good MAC.
+            b64(b"age-encryption.org/v1\n-> X25519 AAAA\nAAAA\n---"),
+            b64(format!("age-encryption.org/v1\n-> mlkem768x25519 x\nA\0AA\n{mac}\n").as_bytes()),
+        ] {
+            let mut broken_doc = doc.clone();
+            broken_doc.projects[0].credentials.insert(
+                "BROKEN".to_string(),
+                seclusor_core::Credential::with_value("secret", &broken),
+            );
+            stamp_document_schema_version(&mut broken_doc).expect_err("unreadable header");
+            serialize_inline_document(&broken_doc).expect_err("not written");
+        }
+    }
+
+    /// Inline document whose serialized form ([`serialize_inline_document`]) is
+    /// exactly `target` bytes: one value encrypted to `recipients`, padded with
+    /// ref-only credentials.
+    fn inline_document_of_size(target: usize, recipients: &[Recipient]) -> SecretsFile {
+        let mut seed = SecretsFile::new("p0");
+        seed.projects[0].credentials.insert(
+            "SEED".to_string(),
+            seclusor_core::Credential::with_value("secret", "seed"),
+        );
+        let mut doc = encrypt_inline(&seed, recipients).expect("seed");
+        let serialized_len =
+            |doc: &SecretsFile| serde_json::to_vec_pretty(doc).expect("pretty").len() + 1;
+        let pad = "r".repeat(1000);
+        let mut n = 0usize;
+        let mut add_ref = |doc: &mut SecretsFile, reference: String| {
+            if doc.projects.last().expect("project").credentials.len()
+                >= seclusor_core::constants::MAX_CREDENTIALS_PER_PROJECT
+            {
+                let slug = format!("p{}", doc.projects.len());
+                doc.projects.push(seclusor_core::Project {
+                    project_slug: slug,
+                    description: None,
+                    credentials: BTreeMap::new(),
+                });
+            }
+            doc.projects
+                .last_mut()
+                .expect("project")
+                .credentials
+                .insert(
+                    format!("K{n:06}"),
+                    seclusor_core::Credential::with_ref("ref", &reference),
+                );
+            n += 1;
+        };
+        while serialized_len(&doc) + 1500 * 100 < target {
+            for _ in 0..100 {
+                add_ref(&mut doc, pad.clone());
+            }
+        }
+        while serialized_len(&doc) + 1500 < target {
+            add_ref(&mut doc, pad.clone());
+        }
+        add_ref(&mut doc, "x".to_string());
+        let short = serialized_len(&doc);
+        assert!(short <= target, "padding overshot: {short} > {target}");
+        let last_project = doc.projects.last_mut().expect("project");
+        let (_, last) = last_project
+            .credentials
+            .iter_mut()
+            .next_back()
+            .expect("last ref");
+        last.reference = Some(format!("x{}", "r".repeat(target - short)));
+        assert_eq!(serialized_len(&doc), target);
+        doc
+    }
+
+    #[test]
+    fn inline_document_size_boundary_names_recipients_and_bundle_remedy() {
+        let recipients = [hybrid_identity().to_public()];
+        let at_limit = inline_document_of_size(MAX_SECRETS_DOC_BYTES, &recipients);
+        let bytes = serialize_inline_document(&at_limit).expect("at the limit");
+        assert_eq!(bytes.len(), MAX_SECRETS_DOC_BYTES);
+        // The same bytes read back: the read cap is the write cap.
+        deserialize_json(&bytes).expect("read at the limit");
+
+        let over = inline_document_of_size(MAX_SECRETS_DOC_BYTES + 1, &recipients);
+        let err = serialize_inline_document(&over).expect_err("one byte over");
+        match &err {
+            CodecError::Core(SeclusorError::InlineDocumentTooLarge {
+                actual,
+                max,
+                recipients,
+            }) => {
+                assert_eq!(*actual, MAX_SECRETS_DOC_BYTES + 1);
+                assert_eq!(*max, MAX_SECRETS_DOC_BYTES);
+                assert_eq!(*recipients, Some(1));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("{}", MAX_SECRETS_DOC_BYTES + 1)),
+            "{msg}"
+        );
+        assert!(msg.contains("1 recipient"), "{msg}");
+        assert!(msg.contains("--from inline --to bundle"), "{msg}");
+
+        // Over-limit bytes are refused on read too.
+        let mut over_bytes = bytes.clone();
+        over_bytes.insert(over_bytes.len() - 1, b' ');
+        assert!(matches!(
+            deserialize_json(&over_bytes),
+            Err(CodecError::Core(SeclusorError::DocumentTooLarge { .. }))
+        ));
+    }
+
+    /// Measures the E3 capacity table: how many inline values fit in one
+    /// document at a given recipient count. Not a gate; run with
+    /// `cargo test -p seclusor-codec --release -- --ignored --nocapture inline_capacity`.
+    #[test]
+    #[ignore = "measurement, not a gate"]
+    fn inline_capacity_table() {
+        for kind in [
+            seclusor_crypto::RecipientKind::Classic,
+            seclusor_crypto::RecipientKind::Hybrid,
+        ] {
+            for count in [1usize, 3, 10, 64] {
+                let recipients: Vec<Recipient> = (0..count)
+                    .map(|_| Identity::generate(kind).to_public())
+                    .collect();
+                let mut doc = SecretsFile::new("app");
+                doc.establish_recipients(recipients.iter().map(ToString::to_string).collect())
+                    .expect("metadata");
+                let mut values = 0usize;
+                loop {
+                    // A 40-character token under a typical key name.
+                    let token = format!("tok_{values:036}");
+                    let ct = seclusor_crypto::encrypt_inline_value(token.as_bytes(), &recipients)
+                        .expect("encrypt");
+                    let mut next = doc.clone();
+                    if next.projects.last().expect("project").credentials.len()
+                        >= seclusor_core::constants::MAX_CREDENTIALS_PER_PROJECT
+                    {
+                        next.projects.push(seclusor_core::Project {
+                            project_slug: format!("app{}", next.projects.len()),
+                            description: None,
+                            credentials: BTreeMap::new(),
+                        });
+                    }
+                    next.projects
+                        .last_mut()
+                        .expect("project")
+                        .credentials
+                        .insert(
+                            format!("SERVICE_API_TOKEN_{values:04}"),
+                            seclusor_core::Credential::with_value("secret", &ct),
+                        );
+                    match serialize_inline_document(&next) {
+                        Ok(_) => {
+                            doc = next;
+                            values += 1;
+                        }
+                        Err(CodecError::Core(SeclusorError::InlineDocumentTooLarge { .. })) => {
+                            break
+                        }
+                        Err(other) => panic!("{other}"),
+                    }
+                }
+                let per_value = serialize_inline_document(&doc).expect("fits").len() / values;
+                println!(
+                    "{kind:?} recipients={count:>2} values={values:>3} bytes/value~{per_value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_size_error_counts_recipients_without_metadata() {
+        let recipients = [
+            fixture_recipient(),
+            Identity::generate(seclusor_crypto::RecipientKind::Classic).to_public(),
+        ];
+        let mut doc = inline_document_of_size(MAX_SECRETS_DOC_BYTES + 1, &recipients);
+        // Without metadata the count comes from the values' headers. The
+        // document loses its `recipients` line, so pad it back over the limit.
+        doc.recipients = None;
+        let last = doc.projects.last_mut().expect("project");
+        let (_, cred) = last.credentials.iter_mut().next_back().expect("ref");
+        let reference = cred.reference.take().expect("ref");
+        cred.reference = Some(format!("{reference}{}", "r".repeat(400)));
+        match serialize_inline_document(&doc) {
+            Err(CodecError::Core(SeclusorError::InlineDocumentTooLarge { recipients, .. })) => {
+                assert_eq!(recipients, Some(2));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
@@ -1464,8 +2030,39 @@ mod tests {
         let inline =
             encrypt_inline(&secrets, &[fixture_recipient()]).expect("inline encrypt nested");
         assert!(inline.has_inline_ciphertext());
-        let nested_bundle =
-            encrypt_bundle(&inline, &[fixture_recipient()]).expect("bundle encrypt nested");
+        // The codec refuses to write such a bundle, by every bundle writer...
+        assert!(matches!(
+            encrypt_bundle(&inline, &[fixture_recipient()]),
+            Err(CodecError::NestedInlineInBundle { .. })
+        ));
+        assert!(matches!(
+            encrypt_bundle_with_passphrase(&inline, "pass"),
+            Err(CodecError::NestedInlineInBundle { .. })
+        ));
+        let plain_bundle = encrypt_bundle(&secrets, &[fixture_recipient()]).expect("bundle");
+        let nested_value = inline.projects[0].credentials["A_KEY"].value.clone();
+        assert!(matches!(
+            mutate_bundle(
+                &plain_bundle,
+                &[fixture_identity()],
+                &[fixture_recipient()],
+                |doc| {
+                    doc.projects[0]
+                        .credentials
+                        .get_mut("A_KEY")
+                        .expect("A_KEY")
+                        .value = nested_value;
+                    Ok(())
+                }
+            ),
+            Err(CodecError::NestedInlineInBundle { .. })
+        ));
+        // ...so build one by hand to check the read side still refuses it.
+        let nested_bundle = seclusor_crypto::encrypt(
+            &serde_json::to_vec(&inline).expect("json"),
+            &[fixture_recipient()],
+        )
+        .expect("raw nested bundle");
 
         let err = resolve_runtime_document(&nested_bundle, &[fixture_identity()])
             .expect_err("nested inline in bundle");
@@ -1483,7 +2080,12 @@ mod tests {
         let secrets = fixture_secrets();
         let inline =
             encrypt_inline(&secrets, &[fixture_recipient()]).expect("inline encrypt nested");
-        encrypt_bundle_to_file(&inline, &[fixture_recipient()], &path).expect("write nested");
+        let nested = seclusor_crypto::encrypt(
+            &serde_json::to_vec(&inline).expect("json"),
+            &[fixture_recipient()],
+        )
+        .expect("raw nested bundle");
+        std::fs::write(&path, nested).expect("write nested");
 
         let err = resolve_runtime_document_from_file(&path, &[fixture_identity()])
             .expect_err("nested from file");

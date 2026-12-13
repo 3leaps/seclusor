@@ -6,8 +6,8 @@ use seclusor_codec::{
 
 use crate::cli::ConvertArgs;
 use crate::error::{CliError, CliResult};
-use crate::io::{read_secrets_file, write_secrets_file};
-use crate::resolve::{resolve_document_recipients, resolve_identities};
+use crate::io::read_secrets_file;
+use crate::resolve::{resolve_identities, resolve_recipients};
 
 pub(crate) fn handle_convert(args: ConvertArgs) -> CliResult<()> {
     let from: StorageCodec = args.from.into();
@@ -18,14 +18,17 @@ pub(crate) fn handle_convert(args: ConvertArgs) -> CliResult<()> {
         ));
     }
 
-    let recipients = resolve_document_recipients(&args.recipients)?;
+    let recipients = resolve_recipients(&args.recipients)?;
     let identities = resolve_identities(&args.identities, &args.passphrase, true)?;
 
     match (from, to) {
         (StorageCodec::Bundle, StorageCodec::Inline) => {
             let decrypted = decrypt_bundle_from_file(&args.input, &identities)?;
             let inline = encrypt_inline(&decrypted, &recipients)?;
-            write_secrets_file(&args.output, &inline, false)?;
+            // The inline serializer refuses an oversized document before the
+            // output is touched, naming the bundle codec as the remedy.
+            let data = seclusor_codec::serialize_inline_document(&inline)?;
+            seclusor_crypto::acl::write_private_file(&args.output, &data, false)?;
         }
         (StorageCodec::Inline, StorageCodec::Bundle) => {
             let inline = read_secrets_file(&args.input)?;

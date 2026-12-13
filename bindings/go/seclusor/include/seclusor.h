@@ -130,6 +130,8 @@ void seclusor_keyring_handle_free(struct SeclusorKeyringHandle *handle);
 /**
  * Add one recipient string (`age1...`) to a keyring handle.
  *
+ * A recipient the handle already holds is not added again.
+ *
  * # Safety
  * `handle` must be a valid mutable keyring handle pointer from this library.
  * `recipient` must be a valid non-null C string.
@@ -164,6 +166,9 @@ enum SeclusorResult seclusor_keyring_handle_status(const struct SeclusorKeyringH
 
 /**
  * Rekey bundle ciphertext using identities and recipients currently loaded in keyring handle.
+ *
+ * When the bundle records `recipients` metadata, it is replaced by the keyring's
+ * recipients.
  *
  * # Safety
  * `handle` must be a valid keyring handle pointer from this library.

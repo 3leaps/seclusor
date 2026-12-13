@@ -158,10 +158,17 @@ binaries that predate schema v1.1.0 recipients support and use
 `deny_unknown_fields` **fail closed** on those documents (safe direction).
 Documents without `recipients` remain readable on older binaries.
 
+Documents holding hybrid post-quantum keys, in `recipients` metadata or as the
+recipients of any ciphertext, use schema **v1.2.0**. The version is worked out
+again on every write, so a document rekeyed back to classic recipients returns
+to v1.1.0 or v1.0.0. Releases before v0.3.0 refuse v1.2.0 documents by version
+(safe direction; they cannot decrypt hybrid ciphertext either).
+
 ---
 
 ## 8. Related
 
 - ADR-0012 — recipients metadata schema v1.1.0
+- `schemas/seclusor/v1.2.0/README.md` — hybrid recipients schema
 - App Note 02 — encrypted read / runtime patterns
 - Guides: key-management (rekey), identity-and-recipients, codecs

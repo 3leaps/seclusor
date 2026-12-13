@@ -7,12 +7,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use seclusor_codec::{
-    encrypted_value_keys, ensure_no_plaintext_credential_values, mutate_bundle, DocumentSource,
-};
-use seclusor_core::constants::MAX_SECRETS_DOC_BYTES;
-use seclusor_core::validate::{compare_recipient_sets, validate_strict, RecipientSetRelation};
+use seclusor_codec::{encrypted_value_keys, mutate_bundle, DocumentSource};
+use seclusor_core::validate::{compare_recipient_sets, RecipientSetRelation};
 use seclusor_core::{SeclusorError, SecretsFile};
+use seclusor_crypto::StanzaCensus;
 use seclusor_crypto::{Identity, Recipient};
 use zeroize::Zeroizing;
 
@@ -20,7 +18,7 @@ use crate::atomic_write::{atomic_write_ciphertext, AtomicWriteOptions};
 use crate::cli::RecipientArgs;
 use crate::error::{CliError, CliResult};
 use crate::io::refuse_encrypted_write;
-use crate::resolve::resolve_document_recipients;
+use crate::resolve::resolve_recipients;
 
 /// Canonical recipient set for an encrypting write.
 #[derive(Debug, Clone)]
@@ -35,8 +33,8 @@ pub(crate) struct ResolvedWriteRecipients {
     pub relation: RecipientSetRelation,
 }
 
-/// Explicit document targets, resolved once and checked against the document
-/// rule; `None` when no explicit recipient channel is given.
+/// Explicit document targets, resolved once with the post-quantum recipient
+/// policy applied; `None` when no explicit recipient channel is given.
 ///
 /// Encrypting-write handlers call this before unlocking any identity and pass
 /// the result to [`resolve_write_recipients`].
@@ -44,46 +42,42 @@ pub(crate) fn resolve_explicit_document_targets(
     args: &RecipientArgs,
 ) -> CliResult<Option<Vec<Recipient>>> {
     if recipient_channels_present(args) {
-        Ok(Some(resolve_document_recipients(args)?))
+        Ok(Some(resolve_recipients(args)?))
     } else {
         Ok(None)
     }
 }
 
 /// [`resolve_explicit_document_targets`] for a write that encrypts nothing
-/// (a reference edit): the document rule without the post-quantum policy.
+/// (a reference edit): the same set without the post-quantum policy.
 pub(crate) fn resolve_explicit_document_target_set(
     args: &RecipientArgs,
 ) -> CliResult<Option<Vec<Recipient>>> {
     if !recipient_channels_present(args) {
         return Ok(None);
     }
-    let recipients = crate::resolve::resolve_recipient_set(args)?;
-    seclusor_core::validate::ensure_document_target_recipients(
-        recipients.iter().map(ToString::to_string),
-    )?;
-    Ok(Some(recipients))
+    Ok(Some(crate::resolve::resolve_recipient_set(args)?))
 }
 
-/// Check the `recipients` metadata of an inline document against the document
-/// rule from its raw JSON, before any identity is unlocked or value decrypted.
+/// Apply the post-quantum recipient policy to the `recipients` metadata of an
+/// inline document from its raw JSON, before any identity is unlocked or value
+/// decrypted, when the write `encrypts` values to that set.
 ///
-/// Unparseable input is left to the document loader, which reports it. When
-/// the write `encrypts` values, the post-quantum policy applies to them too.
+/// Unparseable input is left to the document loader, which reports it.
 pub(crate) fn ensure_inline_metadata_targets(prior_bytes: &[u8], encrypts: bool) -> CliResult<()> {
     #[derive(serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
         recipients: Option<Vec<String>>,
     }
+    if !encrypts {
+        return Ok(());
+    }
     if let Ok(Metadata {
         recipients: Some(recipients),
     }) = serde_json::from_slice::<Metadata>(prior_bytes)
     {
-        seclusor_core::validate::ensure_document_target_recipients(&recipients)?;
-        if encrypts {
-            crate::pq_policy::check_encryption_target_strings(&recipients)?;
-        }
+        crate::pq_policy::check_encryption_target_strings(&recipients)?;
     }
     Ok(())
 }
@@ -275,18 +269,52 @@ pub(crate) fn inline_establishment_coverage_ok(
     before_encrypted.is_subset(&writing)
 }
 
-/// Fail closed when any **prior** encrypted field's X25519 stanza count diverges
-/// from `expected_recipients` (cardinality tripwire).
+/// Recipient stanzas, by kind, that ciphertext encrypted to the document's
+/// `recipients` metadata must carry.
+pub(crate) fn metadata_census(recipients: &[String]) -> StanzaCensus {
+    let hybrid = recipients
+        .iter()
+        .filter(|recipient| seclusor_core::validate::is_hybrid_recipient_shape(recipient))
+        .count();
+    StanzaCensus {
+        classic: recipients.len() - hybrid,
+        hybrid,
+        ..StanzaCensus::default()
+    }
+}
+
+/// The prior recipient set a write is checked against: document metadata when
+/// present, else the resolved (establishing) set.
+pub(crate) fn prior_recipient_census(
+    metadata: Option<&[String]>,
+    resolved: &[Recipient],
+) -> StanzaCensus {
+    metadata.map_or_else(|| StanzaCensus::expected_for(resolved), metadata_census)
+}
+
+fn census_matches(actual: &StanzaCensus, expected: &StanzaCensus) -> bool {
+    actual.classic == expected.classic
+        && actual.hybrid == expected.hybrid
+        && actual.scrypt == 0
+        && actual.other == 0
+}
+
+fn describe_census(census: &StanzaCensus) -> String {
+    format!("classic {}, hybrid {}", census.classic, census.hybrid)
+}
+
+/// Fail closed when any **prior** encrypted field's recipient stanzas diverge,
+/// by kind, from `expected` (cardinality and kind tripwire).
 ///
 /// Used when document `recipients` metadata is present and on **establishment**
 /// (value writes must not resize the prior set — only `rekey` may).
 /// Green-field docs with no `sec:age:v1:` values make this loop vacuous → first
-/// encrypt may establish freely.
+/// encrypt may establish freely. Any scrypt or other stanza refuses.
 ///
-/// Residual: same-count key swap is not detectable from X25519 headers.
+/// Residual: a same-count, same-kind key swap is not detectable from headers.
 pub(crate) fn ensure_inline_stanza_count_matches(
     secrets: &SecretsFile,
-    expected_recipients: usize,
+    expected: StanzaCensus,
 ) -> CliResult<()> {
     for (project, key) in encrypted_value_keys(secrets) {
         let value = secrets
@@ -300,19 +328,20 @@ pub(crate) fn ensure_inline_stanza_count_matches(
                     "internal error: missing encrypted value for {project}/{key}"
                 ))
             })?;
-        let count =
-            seclusor_crypto::count_inline_x25519_recipient_stanzas(value).map_err(|_| {
-                CliError::Message(format!(
-                    "credential {key:?} in project {project:?} has unreadable age header; \
+        let census = seclusor_crypto::inline_recipient_stanza_census(value).map_err(|_| {
+            CliError::Message(format!(
+                "credential {key:?} in project {project:?} has unreadable age header; \
                  refusing encrypting write (run rekey after repair)"
-                ))
-            })?;
-        if count != expected_recipients {
+            ))
+        })?;
+        if !census_matches(&census, &expected) {
             return Err(CliError::Message(format!(
                 "recipient stanza count mismatch for credential {key:?} in project \
-                 {project:?} (header stanzas: {count}, resolved recipients: \
-                 {expected_recipients}); refuse write — value writes cannot resize \
-                 the recipient set; run `seclusor secrets rekey` to change recipients"
+                 {project:?} (header stanzas: {}, resolved recipients: {}); refuse \
+                 write — value writes cannot resize the recipient set; run \
+                 `seclusor secrets rekey` to change recipients",
+                describe_census(&census),
+                describe_census(&expected)
             )));
         }
     }
@@ -335,22 +364,25 @@ pub(crate) fn refuse_scrypt_bundle_write(ciphertext: &[u8]) -> CliResult<()> {
     Ok(())
 }
 
-/// Fail closed when a **bundle** ciphertext stanza count diverges from the set.
+/// Fail closed when a **bundle** ciphertext's recipient stanzas diverge, by
+/// kind, from the set.
 ///
-/// On establishment this is explicit cardinality must match the prior
-/// header. Resize → rekey only. Residual: same-count key swap not detectable.
+/// On establishment the explicit set's kinds and cardinality must match the
+/// prior header. Resize → rekey only. Residual: a same-count, same-kind key
+/// swap is not detectable.
 pub(crate) fn ensure_bundle_stanza_count_matches(
     ciphertext: &[u8],
-    expected_recipients: usize,
+    expected: StanzaCensus,
 ) -> CliResult<()> {
     refuse_scrypt_bundle_write(ciphertext)?;
-    let count = seclusor_crypto::count_x25519_recipient_stanzas(ciphertext)?;
-    if count != expected_recipients {
+    let census = seclusor_crypto::recipient_stanza_census(ciphertext)?;
+    if !census_matches(&census, &expected) {
         return Err(CliError::Message(format!(
-            "recipient stanza count mismatch for bundle (header stanzas: {count}, \
-             resolved recipients: {expected_recipients}); refuse write — value \
-             writes cannot resize the recipient set; run `seclusor secrets rekey` \
-             to change recipients"
+            "recipient stanza count mismatch for bundle (header stanzas: {}, \
+             resolved recipients: {}); refuse write — value writes cannot resize \
+             the recipient set; run `seclusor secrets rekey` to change recipients",
+            describe_census(&census),
+            describe_census(&expected)
         )));
     }
     Ok(())
@@ -363,19 +395,7 @@ pub(crate) fn commit_inline_ciphertext_document(
     prior_bytes: &[u8],
     secrets: &SecretsFile,
 ) -> CliResult<()> {
-    validate_strict(secrets)?;
-    ensure_no_plaintext_credential_values(secrets)?;
-
-    let mut out = serde_json::to_vec_pretty(secrets)?;
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    if out.len() > MAX_SECRETS_DOC_BYTES {
-        return Err(CliError::Core(SeclusorError::DocumentTooLarge {
-            actual: out.len(),
-            max: MAX_SECRETS_DOC_BYTES,
-        }));
-    }
+    let out = seclusor_codec::serialize_inline_document(secrets)?;
 
     atomic_write_ciphertext(
         path,
@@ -390,9 +410,9 @@ pub(crate) fn commit_inline_ciphertext_document(
 
 /// Decrypt→mutate→re-encrypt a bundle and commit with CAS on the original bytes.
 ///
-/// `expected_recipient_count` describes the prior document set: metadata count
-/// when present, or the establishing explicit set when metadata is absent.
-/// The prior header stanza count must match it (establishment count-guard;
+/// `expected` describes the prior document set by kind: metadata when present,
+/// or the establishing explicit set when metadata is absent.
+/// The prior header stanza census must match it (establishment count-guard;
 /// heterogeneity tripwire when metadata already present). Bundles always have
 /// prior ciphertext (≥1 stanza); there is no green-field bundle via `set`.
 pub(crate) fn commit_bundle_mutation<F>(
@@ -400,7 +420,7 @@ pub(crate) fn commit_bundle_mutation<F>(
     prior_ciphertext: &[u8],
     identities: &[Identity],
     recipients: &[Recipient],
-    expected_recipient_count: usize,
+    expected: StanzaCensus,
     mutate: F,
 ) -> CliResult<()>
 where
@@ -415,7 +435,7 @@ where
         ));
     }
 
-    ensure_bundle_stanza_count_matches(prior_ciphertext, expected_recipient_count)?;
+    ensure_bundle_stanza_count_matches(prior_ciphertext, expected)?;
 
     let result = mutate_bundle(prior_ciphertext, identities, recipients, |secrets| {
         mutate(secrets).map_err(|e| {
@@ -856,6 +876,34 @@ mod tests {
 
     fn fixture_recipient() -> Recipient {
         TEST_IDENTITY.parse::<Identity>().expect("id").to_public()
+    }
+
+    /// A header carrying the expected stanzas plus an extra stanza of another
+    /// kind (plugin, unknown, scrypt) does not match a recipient set.
+    #[test]
+    fn stanza_check_refuses_extra_stanzas_of_other_kinds() {
+        let real = seclusor_crypto::encrypt(b"v", &[fixture_recipient()]).expect("encrypt");
+        let mac_at = real
+            .windows(4)
+            .position(|w| w == b"\n---")
+            .expect("mac line")
+            + 1;
+        let with_extra = |extra: &[u8]| [&real[..mac_at], extra, &real[mac_at..]].concat();
+        let expected = StanzaCensus {
+            classic: 1,
+            ..StanzaCensus::default()
+        };
+        ensure_bundle_stanza_count_matches(&real, expected).expect("exact match");
+        let err =
+            ensure_bundle_stanza_count_matches(&with_extra(b"-> piv-p256 x\nAAAA\n"), expected)
+                .expect_err("plugin stanza refused");
+        assert!(err.to_string().contains("mismatch"), "{err}");
+        // age itself refuses scrypt beside another stanza; refused either way.
+        ensure_bundle_stanza_count_matches(
+            &with_extra(b"-> scrypt c2FsdHNhbHRzYWx0c2FsdA 18\nAAAA\n"),
+            expected,
+        )
+        .expect_err("scrypt stanza refused");
     }
 
     #[test]

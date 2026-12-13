@@ -192,7 +192,7 @@ seclusor/
 │   ├── go/seclusor/           # Go CGo wrapper
 │   └── typescript/            # TypeScript NAPI-RS addon
 ├── schemas/
-│   └── seclusor/               # Versioned JSON Schemas (v1.0.0 and v1.1.0)
+│   └── seclusor/               # Versioned JSON Schemas (v1.0.0 to v1.2.0)
 └── docs/
     └── decisions/             # ADRs, SecDRs, DDRs
 ```

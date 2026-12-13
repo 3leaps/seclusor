@@ -175,9 +175,18 @@ pub fn load_identity_file(path: impl AsRef<Path>) -> Result<Vec<Identity>> {
 
 /// Encrypt plaintext for one or more recipients.
 ///
-/// At most [`MAX_RECIPIENTS`] recipients; the result always fits the header
-/// limits that decryption enforces.
+/// At most [`MAX_RECIPIENTS`] distinct recipients; the result always fits the
+/// header limits that decryption enforces. A recipient listed more than once
+/// gets one stanza, so the header always has one stanza per distinct key (the
+/// set that document `recipients` metadata records).
 pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
+    let distinct: Vec<Recipient> = recipients
+        .iter()
+        .filter(|recipient| seen.insert(*recipient))
+        .cloned()
+        .collect();
+    let recipients = distinct.as_slice();
     if recipients.is_empty() {
         return Err(CryptoError::MissingRecipients);
     }
@@ -400,10 +409,12 @@ pub struct StanzaCensus {
 }
 
 impl StanzaCensus {
-    /// The census a file encrypted to exactly `recipients` must have.
+    /// The census a file encrypted to exactly `recipients` must have. Like
+    /// [`encrypt`], a recipient listed more than once counts once.
     pub fn expected_for(recipients: &[Recipient]) -> Self {
         let mut census = StanzaCensus::default();
-        for recipient in recipients {
+        let mut seen = std::collections::HashSet::new();
+        for recipient in recipients.iter().filter(|r| seen.insert(*r)) {
             match recipient.kind() {
                 RecipientKind::Classic => census.classic += 1,
                 RecipientKind::Hybrid => census.hybrid += 1,
@@ -433,7 +444,21 @@ impl std::fmt::Display for StanzaCensus {
 /// Accepts binary and ASCII-armored age files. Age v1 grease stanzas
 /// (`-> <tag>-grease ...`) are ignored by every compliant recipient and are
 /// not counted. The scan stops at the header MAC line.
+///
+/// Fails closed with [`CryptoError::InvalidCiphertext`] unless the input
+/// starts with an age v1 header that the age parser accepts (version line,
+/// stanza grammar and canonical body encoding, and a complete MAC line).
+/// Headers over the parsing limits are refused first, as on decrypt. The MAC
+/// itself is not verified; that needs a file key.
 pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
+    ensure_header_within_limits(
+        ciphertext,
+        HeaderInput::ArmoredOrBinary,
+        CryptoError::InvalidCiphertext,
+    )?;
+    // Header grammar is the age parser's: the scan below only counts.
+    age::Decryptor::new_buffered(age::armor::ArmoredReader::new(ciphertext))
+        .map_err(|_| CryptoError::InvalidCiphertext)?;
     // Normalize armored → binary stream for a single scan path.
     let mut normalized = Vec::new();
     {
@@ -444,8 +469,15 @@ pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
     }
     // Age v1 headers list recipient stanzas as ASCII lines beginning with "-> TAG ".
     // Scan bytes (payload after --- is binary and not UTF-8).
+    const VERSION_LINE: &[u8] = b"age-encryption.org/v1";
     let mut census = StanzaCensus::default();
-    for line in normalized.split(|&b| b == b'\n') {
+    let mut lines = normalized.split(|&b| b == b'\n');
+    let first = lines.next().unwrap_or_default();
+    if first.strip_suffix(b"\r").unwrap_or(first) != VERSION_LINE {
+        return Err(CryptoError::InvalidCiphertext);
+    }
+    let mut ended_with_mac = false;
+    for line in lines {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(rest) = line.strip_prefix(b"-> ") {
             let tag = rest.split(|&b| b == b' ').next().unwrap_or(rest);
@@ -459,9 +491,16 @@ pub fn recipient_stanza_census(ciphertext: &[u8]) -> Result<StanzaCensus> {
             *slot = slot.saturating_add(1);
         }
         // Header ends at the MAC line; stop so payload bytes cannot inflate counts.
+        // The limits pre-scan has already refused a malformed MAC line, but it
+        // leaves a header that never reaches one to the age parser; here that
+        // is refused.
         if line.starts_with(b"---") {
+            ended_with_mac = true;
             break;
         }
+    }
+    if !ended_with_mac {
+        return Err(CryptoError::InvalidCiphertext);
     }
     Ok(census)
 }
@@ -1126,6 +1165,23 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_recipient_gets_one_stanza() {
+        for kind in [RecipientKind::Classic, RecipientKind::Hybrid] {
+            let identity = Identity::generate(kind);
+            let recipient = identity.to_public();
+            let repeated = [recipient.clone(), recipient.clone(), recipient];
+            let ct = encrypt(b"v", &repeated).expect("encrypt");
+            assert_eq!(recipient_stanza_census(&ct).expect("census").total(), 1);
+            assert_eq!(
+                StanzaCensus::expected_for(&repeated),
+                recipient_stanza_census(&ct).expect("census"),
+                "the prediction matches what encrypt writes"
+            );
+            assert_eq!(decrypt(&ct, &[identity]).expect("decrypt"), b"v");
+        }
+    }
+
+    #[test]
     fn stanza_census_counts_each_kind() {
         let classic: Vec<Recipient> = (0..2)
             .map(|_| Identity::generate(RecipientKind::Classic).to_public())
@@ -1166,8 +1222,7 @@ mod tests {
             -> mlkem768x25519 b\nAAAA\n\
             -> zz-grease c\nAAAA\n\
             -> piv-p256 d\nAAAA\n\
-            -> scrypt e 18\nAAAA\n\
-            --- mac\n\
+            --- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n\
             -> X25519 payload-bytes-look-like-a-stanza\n";
         let census = recipient_stanza_census(header).expect("census");
         assert_eq!(
@@ -1175,11 +1230,55 @@ mod tests {
             StanzaCensus {
                 classic: 1,
                 hybrid: 1,
-                scrypt: 1,
+                scrypt: 0,
                 other: 1,
             }
         );
-        assert_eq!(census.to_string(), "classic 1, hybrid 1, scrypt 1, other 1");
+        assert_eq!(census.to_string(), "classic 1, hybrid 1, scrypt 0, other 1");
+    }
+
+    #[test]
+    fn stanza_census_refuses_input_that_is_not_an_age_header() {
+        let mac = "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let v1 = "age-encryption.org/v1";
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![b'A'; 36],
+            vec![0u8; 36],
+            // No version line.
+            format!("-> X25519 a\nAAAA\n{mac}\n").into_bytes(),
+            // Wrong version.
+            format!("age-encryption.org/v2\n-> X25519 a\nAAAA\n{mac}\n").into_bytes(),
+            // No MAC line, or an unterminated one.
+            format!("{v1}\n-> X25519 a\nAAAA\n").into_bytes(),
+            format!("{v1}\n-> X25519 a\nAAAA\n---").into_bytes(),
+            format!("{v1}\n-> X25519 a\nAAAA\n{mac}").into_bytes(),
+            // Malformed MAC lines.
+            format!("{v1}\n-> X25519 a\nAAAA\n--- mac\n").into_bytes(),
+            format!("{v1}\n-> X25519 a\nAAAA\n---\n").into_bytes(),
+            format!("{v1}\n-> X25519 a\nAAAA\n{mac}A\n").into_bytes(),
+            format!("{v1}\n-> X25519 a\nAAAA\n{}=\n", &mac[..46]).into_bytes(),
+            // A MAC whose last character has non-zero trailing bits.
+            format!("{v1}\n-> X25519 a\nAAAA\n--- {}B\n", "A".repeat(42)).into_bytes(),
+            // Malformed stanza bodies: NUL, non-base64, non-canonical trailing bits.
+            format!("{v1}\n-> mlkem768x25519 x\nA\0AA\n{mac}\n").into_bytes(),
+            format!("{v1}\n-> X25519 a\n!!!!\n{mac}\n").into_bytes(),
+            format!("{v1}\n-> X25519 a\nAAB\n{mac}\n").into_bytes(),
+            // scrypt beside another stanza.
+            format!("{v1}\n-> scrypt c2FsdA 18\nAAAA\n-> X25519 a\nAAAA\n{mac}\n").into_bytes(),
+            // No recipient stanza at all.
+            format!("{v1}\n{mac}\n").into_bytes(),
+        ];
+        for case in cases {
+            assert!(
+                matches!(
+                    recipient_stanza_census(&case),
+                    Err(CryptoError::InvalidCiphertext)
+                ),
+                "accepted {:?}",
+                String::from_utf8_lossy(&case)
+            );
+        }
     }
 
     #[test]
